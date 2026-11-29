@@ -611,7 +611,10 @@ body[data-view-mode="GRID"] #btn-scroll-top.is-visible {
 
 .grid-item {
     width: 100%;
-    padding-bottom: 100%;
+    min-width: 0;
+    min-height: 0;
+    aspect-ratio: 1 / 1;
+    align-self: start;
     border-radius: var(--border-radius);
     background-color: #1e1e1e;
     box-shadow: 0 4px 12px var(--shadow-dark);
@@ -631,6 +634,8 @@ body[data-view-mode="GRID"] #btn-scroll-top.is-visible {
     left: 0;
     width: 100%;
     height: 100%;
+    max-width: 100%;
+    max-height: 100%;
     object-fit: cover;
     display: block;
     pointer-events: none;
@@ -640,6 +645,20 @@ body[data-view-mode="GRID"] #btn-scroll-top.is-visible {
 
 .grid-item canvas.loaded {
     opacity: 1;
+}
+
+.grid-item:has(canvas.thumbnail-failed)::after {
+    content: 'NO PREVIEW';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    font-size: 0.6rem;
+    font-weight: 600;
+    letter-spacing: 0.4px;
+    color: var(--text-secondary);
+    pointer-events: none;
+    white-space: nowrap;
 }
 
 .grid-item .index-badge {
@@ -978,6 +997,11 @@ body.animating #viewer-content { transition: transform 0.25s ease-out; }
     background: rgba(255,255,255,0.2);
     border-radius: 2px;
 }
+
+#loading-cancel, #alert-modal-retry { font-size: 0.75rem; }
+#loading-cancel { margin-top: 18px; }
+#loading-cancel[hidden], #alert-modal-retry[hidden] { display: none; }
+#alert-modal { z-index: 10001; }
 
 #loading-overlay {
     position: fixed;
@@ -1434,12 +1458,13 @@ body.animating #viewer-content { transition: transform 0.25s ease-out; }
     </div>
 </div>
 
-<div id="alert-modal" class="modal-overlay">
+<div id="alert-modal" class="modal-overlay" role="alertdialog" aria-modal="true" aria-labelledby="alert-modal-title" aria-describedby="alert-modal-message">
     <div class="modal-content">
         <div id="alert-modal-title" class="panel-title" style="font-size: 0.9rem; color: var(--text-primary); border: none;">ALERT</div>
         <div id="alert-modal-message" style="font-size: 0.85rem; color: var(--text-secondary); line-height: 1.5; margin: 5px 0 10px 0;"></div>
         <div class="button-group">
-            <button id="alert-modal-ok">OK</button>
+            <button type="button" id="alert-modal-ok">OK</button>
+            <button type="button" id="alert-modal-retry" hidden>RETRY</button>
         </div>
     </div>
 </div>
@@ -1511,10 +1536,11 @@ body.animating #viewer-content { transition: transform 0.25s ease-out; }
     <span style="font-size: 0.7rem; color: var(--text-primary); letter-spacing: 0.5px; font-weight: 600;">Upscaling...</span>
 </div>
 
-<div id="loading-overlay">
-    <div class="spinner"></div>
-    <div style="font-size: 0.8rem; color: var(--text-primary); letter-spacing: 1px; font-weight: 600;">PROCESSING</div>
-    <div id="loading-progress" style="font-size: 0.7rem; color: var(--text-secondary); margin-top: 8px;"></div>
+<div id="loading-overlay" role="dialog" aria-modal="true" aria-labelledby="loading-title" aria-describedby="loading-progress">
+    <div class="spinner" aria-hidden="true"></div>
+    <div id="loading-title" style="font-size: 0.8rem; color: var(--text-primary); letter-spacing: 1px; font-weight: 600;">PROCESSING</div>
+    <div id="loading-progress" role="status" aria-live="polite" style="font-size: 0.7rem; color: var(--text-secondary); margin-top: 8px;"></div>
+    <button type="button" id="loading-cancel" hidden>CANCEL</button>
 </div>
 
 <div id="network-offline-banner" style="position: fixed; top: 16px; right: 16px; z-index: 4000; display: none; align-items: center; gap: 8px; background: rgba(239,68,68,0.18); color: #fecaca; border: 1px solid rgba(239,68,68,0.45); border-radius: 12px; padding: 8px 12px; backdrop-filter: blur(8px); font-size: 0.75rem; font-weight: 600; letter-spacing: 0.4px;">
@@ -1532,7 +1558,7 @@ body.animating #viewer-content { transition: transform 0.25s ease-out; }
 <script src="src/bootstrap/app-context.legacy.js"></script>
 <script src="src/bootstrap/app-file-logic.legacy.js"></script>
 <script src="src/bootstrap/app-task-queue.legacy.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=14"></script>
 <script type="module" src="src/bootstrap/runtime-bridge.js"></script>
 <script type="module" src="src/bootstrap/enhancements.js"></script>
 </body>
