@@ -1189,6 +1189,7 @@ function markGridThumbnailLoaded(canvas, success = true) {
     canvas.classList.toggle('thumbnail-failed', !success);
     canvas.classList.add('loaded');
     if (viewMode === 'GRID') scheduleNavigationContrastUpdate();
+    else if (success && viewMode === 'VIEWER') refreshViewerGridPlaceholder(canvas);
 }
 
 dom.gridArea.addEventListener('scroll', updateGridNavigation, { passive: true });
@@ -2076,6 +2077,7 @@ function showAlertModal(title, message, allowRetry = false) {
         btnOk.onclick = () => cleanup();
         if (btnRetry) {
             btnRetry.hidden = !allowRetry;
+            btnRetry.textContent = typeof allowRetry === 'string' ? allowRetry : 'RETRY';
             btnRetry.onclick = allowRetry ? () => cleanup(true) : null;
         }
         btnOk.focus?.({ preventScroll: true });
@@ -2413,10 +2415,15 @@ async function restoreBookmark(id) {
                 closeAllPanels();
                 switchToIdle();
 
-                setTimeout(() => {
-                    if (window.showDirectoryPicker) handleDirectoryPicker();
-                    else dom.fallbackInputDir.click();
-                }, 100);
+                const selectFolder = await showAlertModal('RESTORE BOOKMARK',
+                    'Choose the original folder to restore this bookmark.', 'SELECT DIRECTORY');
+                if (pendingBookmarkRestoreId !== id) return;
+                if (!selectFolder) {
+                    pendingBookmarkRestoreId = null;
+                    return;
+                }
+                if (typeof window.showDirectoryPicker === 'function') void handleDirectoryPicker();
+                else dom.fallbackInputDir.click();
                 return;
             }
         }
@@ -2627,7 +2634,7 @@ async function saveCurrentImage() {
     if (files.length === 0 || viewMode !== 'VIEWER') return;
 
     const indices = getSpreadGroup(currentIndex);
-    const mediaEls = Array.from(dom.viewerContent.querySelectorAll('img:not(.crossfade-clone), video'));
+    const mediaEls = Array.from(dom.viewerContent.querySelectorAll('.shoga-main-media:not(.crossfade-clone)'));
 
     for (let i = 0; i < indices.length; i++) {
         const idx = indices[i];
@@ -2732,10 +2739,11 @@ function beginLocalMediaSelection() {
     return generation;
 }
 
-async function processDirectoryHandle(handle, titleOverride = null, gridScrollTop = 0) {
+async function processDirectoryHandle(handle, titleOverride = null, gridScrollTop = 0, rootSelection = false) {
     const scanGeneration = ++directoryScanGeneration;
     cancelJellyfinFolderLoad();
     showLoading('SCANNING DIRECTORY', 'Preparing...');
+    let failure = null;
     try {
         const fileList = [];
         const newFolders = [];
@@ -2768,37 +2776,73 @@ async function processDirectoryHandle(handle, titleOverride = null, gridScrollTo
             updateLoading(processedCount + ' / ' + totalFiles + ' (' + percent + '%)');
         }
         if (scanGeneration !== directoryScanGeneration) return;
+        if (rootSelection) dirStack = [{ handle, name: handle.name }];
         currentFolders = newFolders;
         processFileList(fileList, titleOverride || handle.name, gridScrollTop, true);
+        return true;
+    } catch (error) {
+        if (scanGeneration === directoryScanGeneration) failure = error;
     } finally {
         if (scanGeneration === directoryScanGeneration) hideLoading();
     }
+    if (failure && scanGeneration === directoryScanGeneration) {
+        console.warn('[Directory scan]', failure?.name || 'Error');
+        void showAlertModal('DIRECTORY ACCESS', 'Unable to read the selected directory. Check its permissions or try another folder.');
+    }
+    return false;
 }
 
 async function handleDirectoryPicker() {
-    const pickerGeneration = beginLocalMediaSelection();
-    try {
-        const handle = await window.showDirectoryPicker();
-        if (pickerGeneration !== directoryScanGeneration) return;
-        await saveDirHandle(handle);
-        if (pickerGeneration !== directoryScanGeneration) return;
-        await renderRecents();
-        if (pickerGeneration !== directoryScanGeneration) return;
-        dirStack = [{ handle, name: handle.name }];
-        await processDirectoryHandle(handle);
-    } catch (error) {
-        if (pickerGeneration !== directoryScanGeneration) return;
-        pendingBookmarkRestoreId = null;
-        if (error?.name !== 'AbortError') {
-            console.warn('[Directory picker]', error);
+    if (handleDirectoryPicker.active) {
+        if (handleDirectoryPicker.active.generation !== directoryScanGeneration) {
+            void showAlertModal('DIRECTORY PICKER', 'The previous system folder chooser is still pending. Close it before opening another one.');
         }
+        return;
+    }
+    const pickerGeneration = beginLocalMediaSelection();
+    const request = { generation: pickerGeneration };
+    handleDirectoryPicker.active = request;
+    const isCurrent = () => pickerGeneration === directoryScanGeneration;
+    showLoading('OPENING DIRECTORY PICKER', 'Waiting for the system folder chooser…', () => {
+        if (!isCurrent()) return;
+        ++directoryScanGeneration;
+        pendingBookmarkRestoreId = null;
+        hideLoading();
+    });
+    const slowTimer = setTimeout(() => {
+        if (isCurrent()) updateLoading('The system folder chooser is still opening…');
+    }, 2500);
+    let handle;
+    let failure;
+    try {
+        handle = await window.showDirectoryPicker();
+    } catch (error) {
+        failure = error;
+    } finally {
+        clearTimeout(slowTimer);
+        if (handleDirectoryPicker.active === request) handleDirectoryPicker.active = null;
+        if (isCurrent()) hideLoading();
+    }
+    if (!isCurrent()) return;
+    if (failure || !handle) {
+        pendingBookmarkRestoreId = null;
+        if (failure && failure.name !== 'AbortError') {
+            console.warn('[Directory picker]', failure.name || 'Error');
+            const alternate = await showAlertModal('DIRECTORY PICKER',
+                'The system folder chooser could not open. Use the alternate picker to open supported files from a folder, without subfolder navigation.', 'USE ALTERNATE PICKER');
+            if (alternate && isCurrent()) dom.fallbackInputDir.click();
+        }
+        return;
+    }
+    if (await processDirectoryHandle(handle, null, 0, true)) {
+        void Promise.resolve().then(() => saveDirHandle(handle)).then(() => renderRecents()).catch(() => {});
     }
 }
 
 dom.btnOpenDir.addEventListener('click', () => {
     dom.openDropdown.classList.remove('active');
-    if (window.showDirectoryPicker) {
-        handleDirectoryPicker();
+    if (typeof window.showDirectoryPicker === 'function') {
+        void handleDirectoryPicker();
     } else {
         beginLocalMediaSelection();
         dom.fallbackInputDir.click();
@@ -2810,14 +2854,22 @@ let jellyfinConfig = { serverUrl: '', accessToken: '', userId: '' };
 const JELLYFIN_LOGIN_HINT_KEY = 'shoga-jf-login-hint';
 const JELLYFIN_AUTO_LOGIN_KEY = 'shoga-jf-auto-login';
 let jellyfinCredentialGeneration = 0;
+let activeJellyfinCredentialLookup = null;
 let jellyfinAutoLoginEnabled = false;
 let jellyfinAutoSubmitting = false;
 let jellyfinLogoutPending = false;
 
 try { jellyfinAutoLoginEnabled = localStorage.getItem(JELLYFIN_AUTO_LOGIN_KEY) === 'true'; } catch (_) { }
 
+function cancelJellyfinCredentialLookup() {
+    ++jellyfinCredentialGeneration;
+    activeJellyfinCredentialLookup?.abort();
+    activeJellyfinCredentialLookup = null;
+}
+
 function setJellyfinAutoLogin(enabled) {
     jellyfinAutoLoginEnabled = !!enabled;
+    if (!jellyfinAutoLoginEnabled) cancelJellyfinCredentialLookup();
     try { localStorage.setItem(JELLYFIN_AUTO_LOGIN_KEY, String(jellyfinAutoLoginEnabled)); } catch (_) { }
     dom.jfAutoLogin?.setAttribute('aria-checked', String(jellyfinAutoLoginEnabled));
 }
@@ -2835,6 +2887,16 @@ function normalizeJellyfinLoginUrl(rawUrl) {
 
 function jellyfinCredentialName(serverUrl) {
     return 'Shoga Viewer — ' + serverUrl;
+}
+
+function jellyfinCredentialId(serverUrl, username) {
+    return 'shoga-jellyfin:' + encodeURIComponent(serverUrl) + ':' + encodeURIComponent(username);
+}
+
+function isMatchingJellyfinCredential(credential, hint) {
+    return credential?.type === 'password' && typeof credential.password === 'string' && !!credential.password &&
+        (credential.id === jellyfinCredentialId(hint.serverUrl, hint.username) ||
+            (credential.id === hint.username && credential.name === jellyfinCredentialName(hint.serverUrl)));
 }
 
 function readJellyfinLoginHint() {
@@ -2856,7 +2918,7 @@ async function rememberJellyfinLogin(serverUrl, username, password, storePasswor
     if (!storePassword || typeof PasswordCredential !== 'function' || !navigator.credentials?.store || !password) return;
     try {
         await navigator.credentials.store(new PasswordCredential({
-            id: username, password, name: jellyfinCredentialName(serverUrl)
+            id: jellyfinCredentialId(serverUrl, username), password, name: jellyfinCredentialName(serverUrl)
         }));
     } catch (_) {
     }
@@ -2872,42 +2934,87 @@ function initializeJellyfinLoginFields() {
     }
 }
 
-async function restoreJellyfinLogin(verifyFilled = false) {
-    const generation = ++jellyfinCredentialGeneration;
+function getJellyfinBrowserCredential(mediation, timeoutMs) {
+    const controller = new AbortController();
+    activeJellyfinCredentialLookup = controller;
+    let timer;
+    let settleCanceled;
+    const canceled = new Promise(resolve => { settleCanceled = resolve; });
+    const onAbort = () => settleCanceled(null);
+    controller.signal.addEventListener('abort', onAbort, { once: true });
+    let request;
+    try {
+        request = Promise.resolve(navigator.credentials.get({
+            password: true, mediation, signal: controller.signal
+        })).catch(() => null);
+    } catch (_) {
+        request = Promise.resolve(null);
+    }
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+    return Promise.race([request, canceled]).finally(() => {
+        clearTimeout(timer);
+        controller.signal.removeEventListener('abort', onAbort);
+        if (activeJellyfinCredentialLookup === controller) activeJellyfinCredentialLookup = null;
+    });
+}
+
+async function restoreJellyfinLogin(verifyFilled = false, allowMediation = false) {
+    cancelJellyfinCredentialLookup();
+    const generation = jellyfinCredentialGeneration;
     const hint = readJellyfinLoginHint();
-    if (!hint || normalizeJellyfinLoginUrl(dom.jfUrl.value) !== hint.serverUrl ||
-        (dom.jfUser.value && dom.jfUser.value.trim() !== hint.username)) return false;
+    if (!hint || normalizeJellyfinLoginUrl(dom.jfUrl.value) !== hint.serverUrl) return false;
+    const scopedId = jellyfinCredentialId(hint.serverUrl, hint.username);
+    if (dom.jfUser.value === scopedId) {
+        dom.jfUser.value = hint.username;
+        if (dom.jfPass.value) return true;
+    }
+    if (dom.jfUser.value && dom.jfUser.value.trim() !== hint.username) return false;
     if (!dom.jfUser.value) dom.jfUser.value = hint.username;
     const previousPassword = dom.jfPass.value;
-    if ((previousPassword && !verifyFilled) || typeof PasswordCredential !== 'function' || !navigator.credentials?.get) return false;
+    if ((previousPassword && !verifyFilled) || !navigator.credentials?.get) return false;
     const url = dom.jfUrl.value;
     const username = dom.jfUser.value;
-    try {
-        const credential = await navigator.credentials.get({ password: true, mediation: 'silent' });
-        if (generation !== jellyfinCredentialGeneration || !dom.jellyfinModal.classList.contains('active') ||
-            dom.jfUrl.value !== url || dom.jfUser.value !== username || dom.jfPass.value !== previousPassword) return false;
-        if (credential?.type === 'password' && credential.id === hint.username &&
-            credential.name === jellyfinCredentialName(hint.serverUrl) &&
-            typeof credential.password === 'string' && credential.password &&
-            (!previousPassword || previousPassword === credential.password)) {
-            dom.jfPass.value = credential.password;
-            return true;
-        }
-    } catch (_) {
+    const isCurrent = () => generation === jellyfinCredentialGeneration &&
+        dom.jellyfinModal.classList.contains('active') && dom.jfUrl.value === url &&
+        dom.jfUser.value === username && dom.jfPass.value === previousPassword;
+    let credential = await getJellyfinBrowserCredential('silent', 3500);
+    if (!isCurrent()) return false;
+    if (!isMatchingJellyfinCredential(credential, hint) && allowMediation &&
+        jellyfinAutoLoginEnabled && !jellyfinLogoutPending) {
+        credential = await getJellyfinBrowserCredential('optional', 20000);
     }
-    return false;
+    if (!isCurrent() || !isMatchingJellyfinCredential(credential, hint) ||
+        (previousPassword && previousPassword !== credential.password)) return false;
+    dom.jfPass.value = credential.password;
+    return true;
 }
 
 async function showJellyfinLogin(allowAutoLogin = false) {
     dom.jellyfinModal.classList.add('active');
+    if (dom.jfError) dom.jfError.style.display = 'none';
+    const hint = readJellyfinLoginHint();
+    if (hint && !dom.jfUrl.value) dom.jfUrl.value = hint.serverUrl;
     const shouldAutoLogin = allowAutoLogin && jellyfinAutoLoginEnabled && !jellyfinLogoutPending;
-    const restoration = restoreJellyfinLogin(shouldAutoLogin);
+    if (shouldAutoLogin && dom.jfError) {
+        dom.jfError.textContent = 'Checking saved Jellyfin sign-in…';
+        dom.jfError.style.display = 'block';
+    }
+    const restoration = restoreJellyfinLogin(shouldAutoLogin, shouldAutoLogin);
     const generation = jellyfinCredentialGeneration;
     lastJellyfinFormUrl = normalizeJellyfinLoginUrl(dom.jfUrl.value);
     lastJellyfinFormUser = dom.jfUser.value.trim();
-    if (!await restoration || !shouldAutoLogin || !jellyfinAutoLoginEnabled || jellyfinLogoutPending ||
+    const restored = await restoration;
+    if (!shouldAutoLogin || !jellyfinAutoLoginEnabled || jellyfinLogoutPending ||
         generation !== jellyfinCredentialGeneration || activeJellyfinLoginController ||
         !dom.jellyfinModal.classList.contains('active') || dom.btnJfConnect.disabled) return;
+    if (!restored) {
+        if (dom.jfError) {
+            dom.jfError.textContent = 'Auto login is on. No matching saved sign-in is available. Connect once and allow your browser to save it.';
+            dom.jfError.style.display = 'block';
+        }
+        return;
+    }
+    if (dom.jfError) dom.jfError.style.display = 'none';
     const form = dom.btnJfConnect.form;
     if (!form?.requestSubmit) return;
     jellyfinAutoSubmitting = true;
@@ -2917,12 +3024,24 @@ async function showJellyfinLogin(allowAutoLogin = false) {
 
 initializeJellyfinLoginFields();
 dom.jfAutoLogin?.setAttribute('aria-checked', String(jellyfinAutoLoginEnabled));
-dom.jfAutoLogin?.addEventListener('click', () => setJellyfinAutoLogin(!jellyfinAutoLoginEnabled));
+dom.jfAutoLogin?.addEventListener('click', () => {
+    setJellyfinAutoLogin(!jellyfinAutoLoginEnabled);
+    if (jellyfinAutoLoginEnabled && !dom.jfPass.value && !activeJellyfinLoginController && !dom.btnJfConnect.disabled) {
+        void showJellyfinLogin(true);
+    } else if (!jellyfinAutoLoginEnabled && !activeJellyfinLoginController) {
+        dom.jfError.style.display = 'none';
+    }
+});
 let lastJellyfinFormUrl = normalizeJellyfinLoginUrl(dom.jfUrl.value);
 let lastJellyfinFormUser = dom.jfUser.value.trim();
 function handleJellyfinLoginFieldChange() {
-    ++jellyfinCredentialGeneration;
+    cancelJellyfinCredentialLookup();
+    if (dom.jfError && !activeJellyfinLoginController) dom.jfError.style.display = 'none';
     const url = normalizeJellyfinLoginUrl(dom.jfUrl.value);
+    const hint = readJellyfinLoginHint();
+    if (hint && url === hint.serverUrl && dom.jfUser.value === jellyfinCredentialId(hint.serverUrl, hint.username)) {
+        dom.jfUser.value = hint.username;
+    }
     const username = dom.jfUser.value.trim();
     if (url !== lastJellyfinFormUrl || username !== lastJellyfinFormUser) {
         dom.jfPass.value = '';
@@ -2932,7 +3051,10 @@ function handleJellyfinLoginFieldChange() {
 }
 dom.jfUrl.addEventListener('input', handleJellyfinLoginFieldChange);
 dom.jfUser.addEventListener('input', handleJellyfinLoginFieldChange);
-dom.jfPass.addEventListener('input', () => { ++jellyfinCredentialGeneration; });
+dom.jfPass.addEventListener('input', () => {
+    cancelJellyfinCredentialLookup();
+    if (!activeJellyfinLoginController) dom.jfError.style.display = 'none';
+});
 
 dom.btnOpenJellyfin.addEventListener('click', () => {
     dom.openDropdown.classList.remove('active');
@@ -2945,7 +3067,7 @@ dom.btnOpenJellyfin.addEventListener('click', () => {
 
 let activeJellyfinLoginController = null;
 dom.btnJfCancel.addEventListener('click', () => {
-    ++jellyfinCredentialGeneration;
+    cancelJellyfinCredentialLookup();
     dom.jfPass.value = '';
     activeJellyfinLoginController?.abort();
     activeJellyfinLoginController = null;
@@ -3228,8 +3350,11 @@ document.getElementById('jf-login-form').addEventListener('submit', async (e) =>
     e.preventDefault();
     if (jellyfinLogoutPending || !dom.jellyfinModal.classList.contains('active')) return;
     const automatic = jellyfinAutoSubmitting;
-    ++jellyfinCredentialGeneration;
+    cancelJellyfinCredentialLookup();
     const rawUrl = dom.jfUrl.value.trim().replace(/\/+$/, '');
+    const hint = readJellyfinLoginHint();
+    if (hint && normalizeJellyfinLoginUrl(rawUrl) === hint.serverUrl &&
+        dom.jfUser.value === jellyfinCredentialId(hint.serverUrl, hint.username)) dom.jfUser.value = hint.username;
     const username = dom.jfUser.value.trim();
     const password = dom.jfPass.value;
     activeJellyfinLoginController?.abort();
@@ -3249,20 +3374,28 @@ document.getElementById('jf-login-form').addEventListener('submit', async (e) =>
             throw new Error('Enter a Jellyfin HTTP(S) base URL without credentials, query or fragment.');
         }
         if (!username) throw new Error('Enter your Jellyfin username.');
+        if (username.startsWith('shoga-jellyfin:')) {
+            dom.jfPass.value = '';
+            throw new Error('The saved sign-in belongs to another Jellyfin server or account.');
+        }
         if (location.protocol === 'https:' && parsed.protocol === 'http:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
             throw new Error('HTTPS apps cannot connect to insecure HTTP Jellyfin servers. Configure HTTPS for Jellyfin.');
         }
         const url = parsed.href.replace(/\/+$/, '');
 
         if (typeof chrome !== 'undefined' && chrome.runtime?.id && chrome.permissions?.request) {
-            const granted = await new Promise((resolve, reject) => {
-                chrome.permissions.request({ origins: [parsed.origin + '/*'] }, allowed => {
+            const origins = [parsed.origin + '/*'];
+            const granted = automatic ? (chrome.permissions.contains && await new Promise(resolve => {
+                chrome.permissions.contains({ origins }, allowed => resolve(!!allowed && !chrome.runtime.lastError));
+            })) : await new Promise((resolve, reject) => {
+                chrome.permissions.request({ origins }, allowed => {
                     const permissionError = chrome.runtime.lastError;
                     if (permissionError) reject(new Error('Chrome host permission: ' + permissionError.message));
                     else resolve(allowed);
                 });
             });
-            if (!granted) throw new Error('Permission denied for the Jellyfin host.');
+            if (!granted) throw new Error(automatic ?
+                'Connect manually once to grant access to this Jellyfin host.' : 'Permission denied for the Jellyfin host.');
         }
 
         const { response: discovery, data: serverInfo } = await jellyfinFetchJson(url + '/System/Info/Public', {
@@ -3775,27 +3908,7 @@ function applyViewerSettingChange(action) {
             }
         });
 
-        const destroySlot = (slot) => {
-            Array.from(slot.children).forEach(child => {
-                if (child._fetchAbortController) {
-                    child._fetchAbortController.abort();
-                    delete child._fetchAbortController;
-                }
-                if (child.hlsInstance) {
-                    child.hlsInstance.destroy();
-                    delete child.hlsInstance;
-                }
-                if (child.tagName && child.tagName.toLowerCase() === 'video') {
-                    child.removeAttribute('src');
-                    child.load();
-                }
-            });
-            slot.replaceChildren();
-        };
-
-        destroySlot(dom.viewerContent);
-        destroySlot(dom.slots.prev);
-        destroySlot(dom.slots.next);
+        clearViewerMediaSlots();
     }
 
     renderViewer();
@@ -3854,7 +3967,7 @@ bindGroup(['upscale-off', 'upscale-bilinear', 'upscale-adptv', 'upscale-anime4k'
             if (v === 'error') upscaleCache.delete(k);
         }
         if (viewMode === 'VIEWER') {
-            dom.viewerSlider.querySelectorAll('.view-slot img:not(.crossfade-clone)').forEach(img => {
+            dom.viewerSlider.querySelectorAll('.view-slot img.shoga-main-media:not(.crossfade-clone)').forEach(img => {
                 if (!img.dataset.upscaleAppliedTier) {
                     executeCrossfadeSwap(img, getRenderableOriginalUrl(img), 'NATIVE_BILINEAR');
                 }
@@ -3865,7 +3978,7 @@ bindGroup(['upscale-off', 'upscale-bilinear', 'upscale-adptv', 'upscale-anime4k'
         startPreloadQueue();
     } else {
         if (viewMode === 'VIEWER') {
-            const imgs = dom.viewerSlider.querySelectorAll('img:not(.crossfade-clone)');
+            const imgs = dom.viewerSlider.querySelectorAll('img.shoga-main-media:not(.crossfade-clone)');
             imgs.forEach(img => {
                 if (img.dataset.upscaleAppliedTier) {
                     executeCrossfadeSwap(img, getRenderableOriginalUrl(img), null);
@@ -6493,10 +6606,7 @@ function updateInfoPanel() {
 function showImageRetryButton(img, fileIndex, label = 'IMAGE LOAD FAILED — TAP TO RETRY') {
     if (!img?.isConnected || !img.parentNode) return;
     const sourceFile = files[fileIndex];
-    if (img._placeholder) {
-        img._placeholder.remove?.();
-        delete img._placeholder;
-    }
+    releaseViewerPlaceholder(img, true);
     const retry = document.createElement('button');
     retry.type = 'button';
     retry.className = img.className + ' broken-file-ui';
@@ -6527,6 +6637,147 @@ function getGridPlaceholderSrc(index, file) {
     const canvas = document.querySelector(`.grid-item[data-index="${index}"] canvas.loaded`);
     if (!canvas || canvas.fileData !== file || canvas._thumbnailReady !== true) return null;
     try { return canvas.toDataURL('image/jpeg', 0.5); } catch (_) { return null; }
+}
+
+function viewerPreviewMediaReady(media) {
+    if (!media) return false;
+    if (media.classList.contains('broken-file-ui')) return true;
+    if (media.tagName === 'IMG') return media._shogaLoadReady === true && media.complete && media.naturalWidth > 0;
+    return media.tagName === 'VIDEO' && media.readyState >= 2;
+}
+
+function matchingViewerPlaceholder(node, index, file) {
+    return node?.classList?.contains('shoga-placeholder') &&
+        node.dataset.fileIndex === String(index) && node._shogaSourceFile === file;
+}
+
+function cancelViewerPlaceholderRequest(media) {
+    const request = media?._shogaPreviewRequest;
+    if (!request) return;
+    delete media._shogaPreviewRequest;
+    clearTimeout(request.timer);
+    request.controller.abort();
+}
+
+function releaseViewerPlaceholder(media, immediate = false) {
+    cancelViewerPlaceholderRequest(media);
+    const preview = media?._placeholder;
+    if (!preview) return;
+    delete media._placeholder;
+    if (preview._shogaOwner !== media) return;
+    preview._shogaOwner = null;
+    const generation = (preview._shogaFadeGeneration || 0) + 1;
+    preview._shogaFadeGeneration = generation;
+    if (immediate) {
+        preview.remove();
+        return;
+    }
+    preview.style.opacity = '0';
+    setTimeout(() => {
+        if (preview._shogaFadeGeneration === generation && !preview._shogaOwner) preview.remove();
+    }, 300);
+}
+
+function ensureViewerPlaceholder(slot, index, file, sideClass = '', media = null, source = null) {
+    if (!file || file.isBroken || viewerPreviewMediaReady(media)) return null;
+    const previous = media?._placeholder;
+    if (previous && (!matchingViewerPlaceholder(previous, index, file) ||
+        previous.parentElement !== slot || previous._shogaOwner !== media)) {
+        delete media._placeholder;
+        if (previous._shogaOwner === media) {
+            previous._shogaOwner = null;
+            if (previous.parentElement === slot) previous.remove();
+        }
+    }
+    let preview = Array.from(slot.children).find(node => matchingViewerPlaceholder(node, index, file));
+    if (!preview) {
+        const src = source || getGridPlaceholderSrc(index, file);
+        if (!src) return null;
+        preview = document.createElement('img');
+        preview.dataset.fileIndex = String(index);
+        preview._shogaSourceFile = file;
+        preview.alt = '';
+        preview.setAttribute('aria-hidden', 'true');
+        preview.src = src;
+        slot.appendChild(preview);
+    }
+    preview.className = 'shoga-placeholder' + (sideClass ? ' ' + sideClass : '');
+    preview._shogaFadeGeneration = (preview._shogaFadeGeneration || 0) + 1;
+    preview.style.opacity = '';
+    if (media) {
+        if (preview._shogaOwner && preview._shogaOwner !== media && preview._shogaOwner._placeholder === preview) {
+            delete preview._shogaOwner._placeholder;
+        }
+        preview._shogaOwner = media;
+        media._placeholder = preview;
+        cancelViewerPlaceholderRequest(media);
+    }
+    return preview;
+}
+
+function scheduleViewerPlaceholderRequest(slot, index, file, sideClass, media) {
+    if (slot !== dom.viewerContent || !file || file.isBroken || viewerPreviewMediaReady(media) ||
+        media._shogaPreviewRequest || media._placeholder) return;
+    if (!file.isJellyfin && (isLowEndHardware || isVideoFileLike(file))) return;
+    const controller = new AbortController();
+    const request = { controller, timer: null };
+    media._shogaPreviewRequest = request;
+    const isCurrent = () => media._shogaPreviewRequest === request && !controller.signal.aborted &&
+        viewMode === 'VIEWER' && media.isConnected && dom.viewerContent.contains(media) &&
+        files[index] === file && media.dataset.fileIndex === String(index) && !viewerPreviewMediaReady(media);
+    request.timer = setTimeout(async () => {
+        let bitmap = null;
+        try {
+            if (!isCurrent() || ensureViewerPlaceholder(slot, index, file, sideClass, media)) return;
+            const queue = scheduleViewerPlaceholderRequest.queue ||= createJellyfinViewerRequestPool(() => 1, () => 0);
+            await queue(media, controller.signal, async () => {
+                if (!isCurrent() || ensureViewerPlaceholder(slot, index, file, sideClass, media)) return;
+                const size = isLowEndHardware ? 100 : 150;
+                let source = file;
+                if (file.isJellyfin) {
+                    source = await fetchJellyfinImageBlob(file, size, controller.signal, { thumbnail: true, reduced: true });
+                } else if (!await canParallelizeThumbnail(file, navigator.deviceMemory || 2)) {
+                    return;
+                }
+                if (!isCurrent()) return;
+                bitmap = await decodeThumbnailBitmap(source, file.isJellyfin ? undefined :
+                    { resizeWidth: size, resizeQuality: 'low' }, controller.signal);
+                if (!isCurrent()) return;
+                const canvas = document.createElement('canvas');
+                try {
+                    drawBoundedThumbnail(bitmap, canvas, size, bitmap.width, bitmap.height);
+                    if (isCurrent()) ensureViewerPlaceholder(slot, index, file, sideClass, media, canvas.toDataURL('image/jpeg', 0.65));
+                } finally {
+                    canvas.width = canvas.height = 0;
+                }
+            });
+        } catch (_) {
+        } finally {
+            bitmap?.close?.();
+            if (media._shogaPreviewRequest === request) delete media._shogaPreviewRequest;
+        }
+    }, 180);
+}
+
+function attachViewerPlaceholder(slot, index, file, sideClass, media) {
+    if (!ensureViewerPlaceholder(slot, index, file, sideClass, media)) {
+        scheduleViewerPlaceholderRequest(slot, index, file, sideClass, media);
+    }
+}
+
+function refreshViewerGridPlaceholder(canvas) {
+    const file = canvas.fileData;
+    const index = Number(canvas.parentElement?.dataset.index);
+    if (!Number.isInteger(index) || files[index] !== file) return;
+    for (const slot of [dom.viewerContent, dom.slots.prev, dom.slots.next]) {
+        const media = Array.from(slot.children).find(node => node.classList.contains('shoga-main-media') &&
+            node.dataset.fileIndex === String(index) && !node.classList.contains('crossfade-clone'));
+        if (!media || viewerPreviewMediaReady(media) ||
+            (media.tagName === 'IMG' && media._shogaSourceFile && media._shogaSourceFile !== file)) continue;
+        const side = media.classList.contains('spread-left') ? 'spread-left' :
+            media.classList.contains('spread-right') ? 'spread-right' : '';
+        ensureViewerPlaceholder(slot, index, file, side, media);
+    }
 }
 
 function populateSlot(slot, targetIndex, token = null, onComplete = null) {
@@ -6563,7 +6814,9 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
     }
 
     if (needsRebuild) {
-        clearViewerSlot(slot);
+        const retainedPreviews = Array.from(slot.children).filter(node =>
+            indices.some(index => !files[index]?.isBroken && matchingViewerPlaceholder(node, index, files[index])));
+        clearViewerSlot(slot, retainedPreviews);
         const networkTasks = [];
         indices.forEach((idx, i) => {
             if (files[idx] && files[idx].isBroken) {
@@ -6600,46 +6853,8 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
             mediaEl.classList.add('shoga-main-media');
             normalizeMediaElementLayout(mediaEl);
 
-            let placeholder = null;
-            const placeholderSrc = getGridPlaceholderSrc(idx, files[idx]);
-
-            if (placeholderSrc) {
-                placeholder = document.createElement('img');
-                networkTasks.push({ idx, isPlaceholder: true, execute: () => { placeholder.src = placeholderSrc; } });
-
-                placeholder.className = mediaEl.className;
-                placeholder.classList.remove('shoga-main-media');
-                placeholder.classList.add('shoga-placeholder');
-
-                let customCss = 'position:absolute; z-index:-1; filter:blur(10px); opacity:0.5; transition:opacity 0.3s; pointer-events:none; ';
-
-                if (mode === 'SPREAD' && indices.length === 2) {
-                    if (fitMode === 'WIDTH') {
-                        customCss += i === 0
-                            ? 'width:50%; height:auto; left:0; top:auto; bottom:auto; object-fit:contain; object-position:right center;'
-                            : 'width:50%; height:auto; right:0; top:auto; bottom:auto; object-fit:contain; object-position:left center;';
-                    } else {
-                        customCss += i === 0
-                            ? 'width:50%; height:100%; left:0; top:0; object-fit:contain; object-position:right center;'
-                            : 'width:50%; height:100%; right:0; top:0; object-fit:contain; object-position:left center;';
-                    }
-                } else {
-                    if (fitMode === 'WIDTH') {
-                        customCss += 'width:100%; height:auto; left:0; right:0; margin:auto; top:auto; bottom:auto; object-fit:contain; object-position:center;';
-                    } else if (fitMode === 'HEIGHT') {
-                        customCss += 'width:auto; height:100%; left:0; right:0; margin:auto; top:0; bottom:0; object-fit:contain; object-position:center;';
-                    } else if (fitMode === 'ORIGINAL') {
-                        customCss += 'width:auto; height:auto; left:0; right:0; margin:auto; top:auto; bottom:auto; object-fit:contain; object-position:center;';
-                    } else {
-                        customCss += 'width:100%; height:100%; left:0; top:0; object-fit:contain; object-position:center;';
-                    }
-                }
-
-                placeholder.style.cssText = customCss;
-                slot.style.position = 'relative';
-                slot.appendChild(placeholder);
-                mediaEl._placeholder = placeholder;
-            }
+            const sideClass = mode === 'SPREAD' && indices.length === 2 ? (i === 0 ? 'spread-left' : 'spread-right') : '';
+            attachViewerPlaceholder(slot, idx, files[idx], sideClass, mediaEl);
 
             if (isVideo) {
                 mediaEl.controls = true;
@@ -6647,18 +6862,9 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                 mediaEl.loop = true;
                 mediaEl.muted = true;
 
-                mediaEl.addEventListener('loadeddata', function () {
-                    if (this._placeholder) {
-                        const ph = this._placeholder;
-                        delete this._placeholder;
-                        setTimeout(() => {
-                            if (ph && ph.parentNode) {
-                                ph.style.opacity = '0';
-                                setTimeout(() => { if (ph && ph.parentNode) ph.parentNode.removeChild(ph); }, 300);
-                            }
-                        }, 250);
-                    }
-                }, { once: true });
+                mediaEl.onloadeddata = function () {
+                    if (this.isConnected && files[idx] === sourceVideoFile && this.readyState >= 2) releaseViewerPlaceholder(this);
+                };
 
                 networkTasks.push({
                     idx, isPlaceholder: false, execute: () => {
@@ -6713,10 +6919,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                 const sourceVideoFile = files[idx];
                 mediaEl.onerror = function () {
                     if (!this.isConnected || files[idx] !== sourceVideoFile) { vidResolve(); return; }
-                    if (this._placeholder) {
-                        if (this._placeholder.parentNode) this._placeholder.parentNode.removeChild(this._placeholder);
-                        delete this._placeholder;
-                    }
+                    releaseViewerPlaceholder(this, true);
                     if (this.error?.code === 4) {
                         handleVideoTranscode(sourceVideoFile, idx, this);
                     } else {
@@ -6798,16 +7001,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                             delete this.dataset.loadFailed;
                             this.style.opacity = '1';
                             if (sourceFile.isJellyfin && dom.viewerContent.contains(this)) populateAdjacentViewerSlots(currentRenderToken);
-                            if (this._placeholder) {
-                                const ph = this._placeholder;
-                                delete this._placeholder;
-                                setTimeout(() => {
-                                    if (ph && ph.parentNode) {
-                                        ph.style.opacity = '0';
-                                        setTimeout(() => { if (ph && ph.parentNode) ph.parentNode.removeChild(ph); }, 300);
-                                    }
-                                }, 250);
-                            }
+                            releaseViewerPlaceholder(this);
                             clearTimeout(upscaleDebounceTimer);
                             upscaleDebounceTimer = setTimeout(applyUpscaleOverlays, 300);
                             imgResolve();
@@ -6871,13 +7065,16 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                 normalizeMediaElementLayout(mediaEl);
             }
 
-            if (mediaEl.dataset.loadFailed || mediaEl.dataset.originalUrl !== url ||
-                (mediaEl.tagName.toLowerCase() === 'video' && !mediaEl.hasAttribute('src'))) {
+            const needsReload = mediaEl.dataset.loadFailed || mediaEl.dataset.originalUrl !== url ||
+                (mediaEl.tagName.toLowerCase() === 'video' && !mediaEl.hasAttribute('src'));
+            if (!needsReload && !viewerPreviewMediaReady(mediaEl)) attachViewerPlaceholder(slot, idx, files[idx], expectedClass, mediaEl);
+            if (needsReload) {
                 delete mediaEl.dataset.loadFailed;
                 if (mediaEl.tagName === 'IMG') {
                     mediaEl._shogaLoadEpoch = (mediaEl._shogaLoadEpoch || 0) + 1;
                     mediaEl.onload = null;
                     mediaEl.onerror = null;
+                    mediaEl._shogaLoadReady = false;
                     mediaEl.removeAttribute('src');
                     invalidateViewerImageSwap(mediaEl);
                 }
@@ -6892,7 +7089,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                 }
 
                 Array.from(slot.children).forEach(child => {
-                    if (child.classList.contains('crossfade-clone') || child.classList.contains('shoga-placeholder')) {
+                    if (child.classList.contains('crossfade-clone')) {
                         if (expectedClass === '' || child.classList.contains(expectedClass)) {
                             child.remove();
                         }
@@ -6907,70 +7104,17 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                 normalizeMediaElementLayout(mediaEl);
                 clearMediaElementOriginalDimensionLock(mediaEl);
 
-                if (mediaEl._placeholder && mediaEl._placeholder.parentNode) {
-                    mediaEl._placeholder.parentNode.removeChild(mediaEl._placeholder);
-                    delete mediaEl._placeholder;
-                }
-
                 const isVideo = files[idx] && isVideoFileLike(files[idx]);
 
-                let placeholder = null;
-                const placeholderSrc = getGridPlaceholderSrc(idx, files[idx]);
-
-                if (placeholderSrc) {
-                    placeholder = document.createElement('img');
-                    networkTasks.push({ idx, isPlaceholder: true, execute: () => { placeholder.src = placeholderSrc; } });
-
-                    placeholder.className = mediaEl.className;
-                    placeholder.classList.remove('shoga-main-media');
-                    placeholder.classList.add('shoga-placeholder');
-
-                    let customCss = 'position:absolute; z-index:-1; filter:blur(10px); opacity:0.5; transition:opacity 0.3s; pointer-events:none; ';
-
-                    if (mode === 'SPREAD' && indices.length === 2) {
-                        if (fitMode === 'WIDTH') {
-                            customCss += i === 0
-                                ? 'width:50%; height:auto; left:0; top:auto; bottom:auto; object-fit:contain; object-position:right center;'
-                                : 'width:50%; height:auto; right:0; top:auto; bottom:auto; object-fit:contain; object-position:left center;';
-                        } else {
-                            customCss += i === 0
-                                ? 'width:50%; height:100%; left:0; top:0; object-fit:contain; object-position:right center;'
-                                : 'width:50%; height:100%; right:0; top:0; object-fit:contain; object-position:left center;';
-                        }
-                    } else {
-                        if (fitMode === 'WIDTH') {
-                            customCss += 'width:100%; height:auto; left:0; right:0; margin:auto; top:auto; bottom:auto; object-fit:contain; object-position:center;';
-                        } else if (fitMode === 'HEIGHT') {
-                            customCss += 'width:auto; height:100%; left:0; right:0; margin:auto; top:0; bottom:0; object-fit:contain; object-position:center;';
-                        } else if (fitMode === 'ORIGINAL') {
-                            customCss += 'width:auto; height:auto; left:0; right:0; margin:auto; top:auto; bottom:auto; object-fit:contain; object-position:center;';
-                        } else {
-                            customCss += 'width:100%; height:100%; left:0; top:0; object-fit:contain; object-position:center;';
-                        }
-                    }
-
-                    placeholder.style.cssText = customCss;
-                    slot.style.position = 'relative';
-                    slot.appendChild(placeholder);
-                    mediaEl._placeholder = placeholder;
-                }
+                attachViewerPlaceholder(slot, idx, files[idx], expectedClass, mediaEl);
 
                 if (isVideo) {
                     let vidResolve;
                     loadPromises.push(new Promise(r => vidResolve = r));
 
-                    mediaEl.addEventListener('loadeddata', function () {
-                        if (this._placeholder) {
-                            const ph = this._placeholder;
-                            delete this._placeholder;
-                            setTimeout(() => {
-                                if (ph && ph.parentNode) {
-                                    ph.style.opacity = '0';
-                                    setTimeout(() => { if (ph && ph.parentNode) ph.parentNode.removeChild(ph); }, 300);
-                                }
-                            }, 250);
-                        }
-                    }, { once: true });
+                    mediaEl.onloadeddata = function () {
+                        if (this.isConnected && files[idx] === sourceVideoFile && this.readyState >= 2) releaseViewerPlaceholder(this);
+                    };
 
                     networkTasks.push({
                         idx, isPlaceholder: false, execute: () => {
@@ -7021,10 +7165,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                     const sourceVideoFile = files[idx];
                     mediaEl.onerror = function () {
                         if (!this.isConnected || files[idx] !== sourceVideoFile) { vidResolve(); return; }
-                        if (this._placeholder) {
-                            if (this._placeholder.parentNode) this._placeholder.parentNode.removeChild(this._placeholder);
-                            delete this._placeholder;
-                        }
+                        releaseViewerPlaceholder(this, true);
                         if (this.error?.code === 4) {
                             handleVideoTranscode(sourceVideoFile, idx, this);
                         } else {
@@ -7113,16 +7254,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                                 delete this.dataset.loadFailed;
                                 this.style.opacity = '1';
                                 if (sourceFile.isJellyfin && dom.viewerContent.contains(this)) populateAdjacentViewerSlots(currentRenderToken);
-                                if (this._placeholder) {
-                                    const ph = this._placeholder;
-                                    delete this._placeholder;
-                                    setTimeout(() => {
-                                        if (ph && ph.parentNode) {
-                                            ph.style.opacity = '0';
-                                            setTimeout(() => { if (ph && ph.parentNode) ph.parentNode.removeChild(ph); }, 300);
-                                        }
-                                    }, 250);
-                                }
+                                releaseViewerPlaceholder(this);
                                 clearTimeout(upscaleDebounceTimer);
                                 upscaleDebounceTimer = setTimeout(applyUpscaleOverlays, 300);
                                 imgResolve();
@@ -7352,67 +7484,24 @@ function renderViewer() {
             clearViewerSlot(slot);
             return;
         }
-        const rawGroup = getSpreadGroup(targetIndex);
-        const expected = new Set(rawGroup.map(String));
+        const indices = [...getSpreadGroup(targetIndex)];
+        if (mode === 'SPREAD' && indices.length === 2 && readDir === 'RTL') indices.reverse();
+        const expected = new Set(indices.map(String));
         const stale = Array.from(slot.children).some(node =>
             node.classList.contains('shoga-main-media') &&
             (!expected.has(node.dataset.fileIndex) ||
                 (node.tagName === 'IMG' && node._shogaSourceFile !== files[Number(node.dataset.fileIndex)])));
         if (stale) clearViewerSlot(slot);
-        if (slot.children.length > 0) return;
-
-        let indices = [...rawGroup];
-        if (mode === 'SPREAD' && indices.length === 2 && readDir === 'RTL') indices.reverse();
-
-        indices.forEach((idx, i) => {
-            const file = files[idx];
-            if (!file || file.isBroken) return;
-
-            const isVideo = isVideoFileLike(file);
-            const isGif = file.type === 'image/gif' || /\.gif$/i.test(file.name);
-
-            if (!isVideo && !isGif && !file.isJellyfin) return;
-
-            const placeholderSrc = getGridPlaceholderSrc(idx, files[idx]);
-
-            if (placeholderSrc) {
-                const placeholder = document.createElement('img');
-                placeholder.src = placeholderSrc;
-
-                let className = 'shoga-placeholder';
-                if (mode === 'SPREAD' && indices.length === 2) {
-                    className += i === 0 ? ' spread-left' : ' spread-right';
-                }
-                placeholder.className = className;
-
-                let customCss = 'position:absolute; z-index:-1; filter:blur(10px); opacity:0.5; pointer-events:none; ';
-
-                if (mode === 'SPREAD' && indices.length === 2) {
-                    if (fitMode === 'WIDTH') {
-                        customCss += i === 0
-                            ? 'width:50%; height:auto; left:0; top:auto; bottom:auto; object-fit:contain; object-position:right center;'
-                            : 'width:50%; height:auto; right:0; top:auto; bottom:auto; object-fit:contain; object-position:left center;';
-                    } else {
-                        customCss += i === 0
-                            ? 'width:50%; height:100%; left:0; top:0; object-fit:contain; object-position:right center;'
-                            : 'width:50%; height:100%; right:0; top:0; object-fit:contain; object-position:left center;';
-                    }
-                } else {
-                    if (fitMode === 'WIDTH') {
-                        customCss += 'width:100%; height:auto; left:0; right:0; margin:auto; top:auto; bottom:auto; object-fit:contain; object-position:center;';
-                    } else if (fitMode === 'HEIGHT') {
-                        customCss += 'width:auto; height:100%; left:0; right:0; margin:auto; top:0; bottom:0; object-fit:contain; object-position:center;';
-                    } else if (fitMode === 'ORIGINAL') {
-                        customCss += 'width:auto; height:auto; left:0; right:0; margin:auto; top:auto; bottom:auto; object-fit:contain; object-position:center;';
-                    } else {
-                        customCss += 'width:100%; height:100%; left:0; top:0; object-fit:contain; object-position:center;';
-                    }
-                }
-
-                placeholder.style.cssText = customCss;
-                slot.style.position = 'relative';
-                slot.appendChild(placeholder);
-            }
+        for (const node of Array.from(slot.children)) {
+            if (node.classList.contains('shoga-placeholder') &&
+                !indices.some(index => matchingViewerPlaceholder(node, index, files[index]))) node.remove();
+            if (node._shogaPreviewRequest) cancelViewerPlaceholderRequest(node);
+        }
+        indices.forEach((index, position) => {
+            const media = Array.from(slot.children).find(node => node.classList.contains('shoga-main-media') &&
+                node.dataset.fileIndex === String(index) && !node.classList.contains('crossfade-clone'));
+            const side = mode === 'SPREAD' && indices.length === 2 ? (position === 0 ? 'spread-left' : 'spread-right') : '';
+            ensureViewerPlaceholder(slot, index, files[index], side, media || null);
         });
     };
 
@@ -7506,6 +7595,11 @@ function disposeDetachedSlotNode(node) {
     const mediaNodes = [node];
     if (node.querySelectorAll) mediaNodes.push(...node.querySelectorAll('img, video'));
     for (const media of mediaNodes) {
+        if (media._shogaPreviewRequest) cancelViewerPlaceholderRequest(media);
+        if (media._placeholder) {
+            if (media._placeholder._shogaOwner === media) media._placeholder._shogaOwner = null;
+            delete media._placeholder;
+        }
         if (media._shogaLoadEpoch) media._shogaLoadEpoch++;
         if (media.tagName === 'IMG') {
             media.onload = null;
@@ -7528,15 +7622,17 @@ function disposeDetachedSlotNode(node) {
             safeRevokeBlobUrl(blobUrl);
         }
         if (media.tagName === 'VIDEO') {
+            media.onloadeddata = null;
             media.removeAttribute('src');
             media.load();
         }
     }
 }
 
-function clearViewerSlot(slot) {
-    const discarded = Array.from(slot.childNodes);
-    slot.replaceChildren();
+function clearViewerSlot(slot, retained = []) {
+    const keep = new Set(retained);
+    const discarded = Array.from(slot.childNodes).filter(node => !keep.has(node));
+    slot.replaceChildren(...retained);
     discarded.forEach(disposeDetachedSlotNode);
     releaseDeferredBlobUrls();
 }
@@ -8324,7 +8420,7 @@ function handlePointerEnd(e) {
                         }, 260);
                     } else {
                         let newZoom = 2.5;
-                        const imgRef = dom.viewerContent.querySelector('img:not(.crossfade-clone), video');
+                        const imgRef = dom.viewerContent.querySelector('.shoga-main-media:not(.crossfade-clone)');
                         if (imgRef && (imgRef.dataset.origNw || imgRef.naturalWidth || imgRef.videoWidth) && (imgRef.dataset.origNh || imgRef.naturalHeight || imgRef.videoHeight)) {
                             const w = Number(imgRef.dataset.origNw) || imgRef.naturalWidth || imgRef.videoWidth;
                             const h = Number(imgRef.dataset.origNh) || imgRef.naturalHeight || imgRef.videoHeight;
