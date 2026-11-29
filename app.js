@@ -578,8 +578,6 @@ let transcodeAbortController = null;
 const scriptLoader = runtimeTools && runtimeTools.createScriptLoader ? runtimeTools.createScriptLoader() : null;
 
 async function loadFFmpeg() {
-
-
     if (ffmpegLoadPromise) return ffmpegLoadPromise;
     if (ffmpegInstance) return ffmpegInstance;
 
@@ -603,8 +601,6 @@ async function loadFFmpeg() {
                 document.head.appendChild(script);
             });
         };
-
-
         if (!window.FFmpeg) await importScript('./unpkg/ffmpeg.js');
         if (!window.FFmpegUtil) await importScript('./unpkg/index.js');
         const { FFmpeg } = window.FFmpeg;
@@ -746,8 +742,6 @@ async function handleVideoTranscode(file, idx, videoEl) {
 
         const data = await ffmpeg.readFile(outputName);
         if (!isCurrentTranscode()) throw new Error('Aborted or stale transcode');
-
-
         const blob = new Blob([data], { type: 'video/mp4' });
         const newUrl = URL.createObjectURL(blob);
 
@@ -758,8 +752,6 @@ async function handleVideoTranscode(file, idx, videoEl) {
         videoEl.src = newUrl;
         videoEl.play().catch(e => { });
 
-
-
         let cleanupFailed = false;
         for (const tempName of [inputName, outputName]) {
             try { await ffmpeg.deleteFile(tempName); }
@@ -769,8 +761,6 @@ async function handleVideoTranscode(file, idx, videoEl) {
             }
         }
         if (cleanupFailed && ffmpegInstance === ffmpeg) {
-
-
             try { ffmpeg.terminate(); } catch (_) { }
             ffmpegInstance = null;
         }
@@ -1107,7 +1097,6 @@ function sampleNavigationArrow(button, x, y) {
         viewMode === 'VIEWER' && hit?.matches('img, video') && dom.viewerArea.contains(hit) ? hit : null;
     const background = tile ? 30 : 18;
     if (!media) {
-
         if (viewMode === 'GRID' && hit && dom.gridArea.contains(hit) &&
             hit.matches('span, input, button, svg, svg *')) return null;
         return backArrowContrast([background, background, background]);
@@ -1173,7 +1162,6 @@ function scheduleNavigationContrastUpdate() {
         return;
     }
     if (navigationContrastTimer !== null) return;
-
     navigationContrastTimer = setTimeout(() => {
         navigationContrastTimer = null;
         if (backButtonIsVisible()) updateNavigationContrast(dom.btnMobileBack, backArrowPoints);
@@ -1412,7 +1400,6 @@ async function processLightweightQueue() {
             const url = getFileUrl(idx);
             img = new Image();
             img.src = url;
-
             await Promise.race([
                 img.decode(),
                 new Promise(resolve => {
@@ -1421,7 +1408,6 @@ async function processLightweightQueue() {
             ]);
         }
     } catch (_) {
-
     } finally {
         clearTimeout(decodeTimeout);
         if (img) img.removeAttribute('src');
@@ -1438,7 +1424,6 @@ function thumbnailConcurrency(memory, cores) {
     if (memory <= 1 || cores <= 1) return 1;
     return memory >= 4 && cores >= 4 ? 3 : 2;
 }
-
 
 function thumbnailImageDimensions(bytes) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -1486,7 +1471,6 @@ async function canParallelizeThumbnail(file, memory) {
         if (!buffer) return false;
         const dimensions = thumbnailImageDimensions(new Uint8Array(buffer));
         const maxPixels = memory >= 4 ? 6_000_000 : 4_000_000;
-
         return !!dimensions && dimensions[0] * dimensions[1] <= maxPixels &&
             Math.max(...dimensions) <= 8192 &&
             Math.max(...dimensions) / Math.min(...dimensions) <= 8;
@@ -1532,7 +1516,6 @@ function createGridThumbnailScheduler(options) {
                         candidate.parallel = false;
                     }
                 }
-
                 if (pending.get(canvas) !== candidate || !options.isValid(canvas)) {
                     if (pending.get(canvas) === candidate) pending.delete(canvas);
                     continue;
@@ -1624,7 +1607,6 @@ const gridThumbnailScheduler = createGridThumbnailScheduler({
         if (!tile.width || !tile.height || !viewport.height) return Infinity;
         const distance = Math.max(0, viewport.top - tile.bottom, tile.top - viewport.bottom);
         if (distance > 200) return Infinity;
-
         return (distance ? 100000 + distance * 100 : Math.abs(tile.top - viewport.top)) +
             (!file.isJellyfin && isVideoFileLike(file) ? 10000 : 0);
     },
@@ -1671,6 +1653,26 @@ async function decodeThumbnailBitmap(blob, options, signal) {
     }
 }
 
+async function loadJellyfinThumbnail(file, size, signal) {
+    let reduced = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        let decoding = false;
+        try {
+            const blob = await jellyfinImageBlob(file, reduced ? Math.ceil(size / 2) : size, signal, { thumbnail: true, reduced });
+            decoding = true;
+            return await decodeThumbnailBitmap(blob, undefined, signal);
+        } catch (error) {
+            if (signal?.aborted || attempt === 2) throw error;
+            if (!reduced && (decoding || error?.code === 'JELLYFIN_IMAGE_TOO_LARGE')) {
+                reduced = true;
+                continue;
+            }
+            if (!isRetryableJellyfinImageError(error) ||
+                !await waitForJellyfinImageRetry(signal, error, 300 * (attempt + 1))) throw error;
+        }
+    }
+}
+
 function drawBoundedThumbnail(source, canvas, size, width, height) {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
         throw new Error('Invalid thumbnail dimensions.');
@@ -1691,8 +1693,7 @@ async function generateHighPerfThumbnail(file, canvas, signal) {
         let bitmap = null;
         let success = false;
         try {
-            const blob = await jellyfinImageBlob(file, THUMB_SIZE, signal, { thumbnail: true });
-            bitmap = await decodeThumbnailBitmap(blob, undefined, signal);
+            bitmap = await loadJellyfinThumbnail(file, THUMB_SIZE, signal);
             if (!canvas.isConnected || signal?.aborted) return;
             const ctx = drawBoundedThumbnail(bitmap, canvas, THUMB_SIZE, bitmap.width, bitmap.height);
             if (isVideoFileLike(file)) {
@@ -1703,7 +1704,6 @@ async function generateHighPerfThumbnail(file, canvas, signal) {
             if (!canvas.isConnected || signal?.aborted) return;
             console.warn('[Jellyfin thumbnail]', error?.name || 'Error', error?.status || '');
             paintThumbnailFallback(canvas, THUMB_SIZE);
-
         } finally {
             bitmap?.close?.();
             if (canvas.isConnected && !signal?.aborted) markGridThumbnailLoaded(canvas, success);
@@ -1788,7 +1788,6 @@ async function generateHighPerfThumbnail(file, canvas, signal) {
         drawBoundedThumbnail(bitmap, canvas, THUMB_SIZE, bitmap.width, bitmap.height);
         markGridThumbnailLoaded(canvas);
     } catch (error) {
-
         bitmap?.close?.();
         bitmap = null;
         if (error?.name === 'AbortError') {
@@ -2737,7 +2736,6 @@ async function handleDirectoryPicker() {
         await processDirectoryHandle(handle);
     } catch (error) {
         if (pickerGeneration !== directoryScanGeneration) return;
-
         pendingBookmarkRestoreId = null;
         if (error?.name !== 'AbortError') {
             console.warn('[Directory picker]', error);
@@ -2803,14 +2801,12 @@ async function rememberJellyfinLogin(serverUrl, username, password, storePasswor
         localStorage.setItem('shoga-jf-url', serverUrl);
         localStorage.setItem(JELLYFIN_LOGIN_HINT_KEY, JSON.stringify({ serverUrl, username }));
     } catch (_) { }
-
     if (!storePassword || typeof PasswordCredential !== 'function' || !navigator.credentials?.store || !password) return;
     try {
         await navigator.credentials.store(new PasswordCredential({
             id: username, password, name: jellyfinCredentialName(serverUrl)
         }));
     } catch (_) {
-
     }
 }
 
@@ -2838,7 +2834,6 @@ async function restoreJellyfinLogin(verifyFilled = false) {
         const credential = await navigator.credentials.get({ password: true, mediation: 'silent' });
         if (generation !== jellyfinCredentialGeneration || !dom.jellyfinModal.classList.contains('active') ||
             dom.jfUrl.value !== url || dom.jfUser.value !== username || dom.jfPass.value !== previousPassword) return false;
-
         if (credential?.type === 'password' && credential.id === hint.username &&
             credential.name === jellyfinCredentialName(hint.serverUrl) &&
             typeof credential.password === 'string' && credential.password &&
@@ -2847,7 +2842,6 @@ async function restoreJellyfinLogin(verifyFilled = false) {
             return true;
         }
     } catch (_) {
-
     }
     return false;
 }
@@ -2862,7 +2856,6 @@ async function showJellyfinLogin(allowAutoLogin = false) {
     if (!await restoration || !shouldAutoLogin || !jellyfinAutoLoginEnabled || jellyfinLogoutPending ||
         generation !== jellyfinCredentialGeneration || activeJellyfinLoginController ||
         !dom.jellyfinModal.classList.contains('active') || dom.btnJfConnect.disabled) return;
-
     const form = dom.btnJfConnect.form;
     if (!form?.requestSubmit) return;
     jellyfinAutoSubmitting = true;
@@ -2938,6 +2931,12 @@ function jellyfinHttpError(response, action) {
     const error = new Error(message);
     error.status = status;
     error.retryable = status === 429 || status >= 500;
+    const retryAfter = response.headers?.get?.('Retry-After');
+    if (retryAfter) {
+        const seconds = Number(retryAfter);
+        const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now();
+        if (Number.isFinite(delay)) error.retryAfterMs = Math.max(0, delay);
+    }
     return error;
 }
 
@@ -2999,10 +2998,40 @@ function jellyfinImageUrl(file, maxWidth) {
     return file.serverUrl + '/Items/' + encodeURIComponent(file.id) + '/Images/Primary?maxWidth=' + maxWidth;
 }
 
-async function jellyfinImageBlob(file, maxWidth, signal, { thumbnail = false } = {}) {
+function isRetryableJellyfinImageError(error) {
+    return error?.retryable === true || error?.status === 429 ||
+        (error?.status >= 500 && error?.status <= 599) ||
+        error?.name === 'AbortError' || error instanceof TypeError;
+}
+
+function waitForJellyfinImageRetry(signal, error, delayMs) {
+    const delay = Math.max(delayMs, error?.retryAfterMs || 0);
+    if (signal?.aborted || delay > 5000) return Promise.resolve(false);
+    return new Promise(resolve => {
+        let timer;
+        const finish = allowed => {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', cancel);
+            resolve(allowed);
+        };
+        const cancel = () => finish(false);
+        timer = setTimeout(() => finish(!signal?.aborted), delay);
+        signal?.addEventListener('abort', cancel, { once: true });
+    });
+}
+
+function jellyfinImageSizeError() {
+    const error = new Error('Jellyfin image exceeds the device-safe transfer limit.');
+    error.code = 'JELLYFIN_IMAGE_TOO_LARGE';
+    return error;
+}
+
+async function jellyfinImageBlob(file, maxWidth, signal, { thumbnail = false, reduced = false } = {}) {
     const deadline = createJellyfinRequestDeadline(signal, thumbnail ? 9000 : 30000);
     const maxBytes = (thumbnail ? 2 : (typeof isLowEndHardware !== 'undefined' && isLowEndHardware ? 16 : 64)) * 1024 * 1024;
-    const url = jellyfinImageUrl(file, maxWidth) + (thumbnail ? '&maxHeight=' + (maxWidth * 4) + '&quality=80' : '');
+    const url = jellyfinImageUrl(file, maxWidth) +
+        (thumbnail ? '&maxHeight=' + (maxWidth * 4) + '&quality=80' : reduced ? '&maxHeight=' + (maxWidth * 4) : '') +
+        (thumbnail && reduced ? '&format=Jpg' : '');
     try {
         return await deadline.race(async () => {
         const response = await fetch(url, {
@@ -3018,10 +3047,8 @@ async function jellyfinImageBlob(file, maxWidth, signal, { thumbnail = false } =
         }
         const declaredSize = Number(response.headers.get('Content-Length')) || 0;
         if (declaredSize > maxBytes) {
-            throw new Error('Jellyfin image exceeds the device-safe transfer limit.');
+            throw jellyfinImageSizeError();
         }
-
-
 
         const reader = response.body?.getReader?.();
         let blob;
@@ -3036,7 +3063,7 @@ async function jellyfinImageBlob(file, maxWidth, signal, { thumbnail = false } =
                     received += value.byteLength;
                     if (received > maxBytes) {
                         void reader.cancel().catch(() => {});
-                        throw new Error('Jellyfin image exceeds the device-safe transfer limit.');
+                        throw jellyfinImageSizeError();
                     }
                     chunks.push(value);
                 }
@@ -3050,7 +3077,7 @@ async function jellyfinImageBlob(file, maxWidth, signal, { thumbnail = false } =
         }
         if (deadline.signal.aborted) throw new DOMException('Image request aborted', 'AbortError');
         if (!blob.size) throw new Error('Jellyfin returned an empty image.');
-        if (blob.size > maxBytes) throw new Error('Jellyfin image exceeds the device-safe transfer limit.');
+        if (blob.size > maxBytes) throw jellyfinImageSizeError();
         return blob;
         });
     } finally {
@@ -3085,7 +3112,6 @@ function jellyfinNativeMediaUrl(url, file, preferMp4 = false) {
     const streamUrl = preferMp4 ? url.replace('/master.m3u8', '/stream.mp4') : url;
     if (!file?.isJellyfin) return streamUrl;
     const parsed = new URL(streamUrl);
-
     parsed.searchParams.set('api_key', file.accessToken);
     return parsed.href;
 }
@@ -3119,7 +3145,6 @@ document.getElementById('jf-login-form').addEventListener('submit', async (e) =>
             throw new Error('HTTPS apps cannot connect to insecure HTTP Jellyfin servers. Configure HTTPS for Jellyfin.');
         }
         const url = parsed.href.replace(/\/+$/, '');
-
 
         if (typeof chrome !== 'undefined' && chrome.runtime?.id && chrome.permissions?.request) {
             const granted = await new Promise((resolve, reject) => {
@@ -3432,7 +3457,6 @@ async function loadJellyfinFolder(parentId = null, folderName = 'Jellyfin', grid
         });
 
         if (viewMode === 'VIEWER') cancelViewerInteraction();
-
         clearMediaCaches();
         currentFolders = newFolders;
         files = newFiles.sort(fileSortFn);
@@ -3446,7 +3470,6 @@ async function loadJellyfinFolder(parentId = null, folderName = 'Jellyfin', grid
             dirStack = navigation.stack;
             folderFilterText = navigation.folderFilterText || '';
             fileFilterText = navigation.fileFilterText || '';
-            if (navigation.pushHistory) history.pushState({ view: 'GRID', path: folderName }, '');
         } else if (!parentId) {
             dirStack = [{ isJellyfin: true, id: null, name: 'Jellyfin' }];
             folderFilterText = '';
@@ -3498,7 +3521,6 @@ const handleFileInput = (e) => {
     beginLocalMediaSelection();
     showLoading('READING FILES', 'Processing input...');
     try {
-
         dirStack = [];
         currentFolders = [];
         let title = 'Shoga Viewer';
@@ -4436,7 +4458,6 @@ async function processNextPreload() {
                         if (key.startsWith(origUrl + '_' + itemMode + '_')) {
                             let cachedRatio = parseFloat(key.split('_').pop());
                             if (!isNaN(cachedRatio) && cachedRatio >= checkRatio) {
-
                                 needsProcessing = false;
                                 if (shogaVerboseMediaLogs) preloadLogQueue.push(cacheVal === 'error' ? ' -> Failed (retry on mode change)' : ' -> Already processed');
                                 break;
@@ -4749,7 +4770,6 @@ function handleViewerImageFailure(img, fileIndex, sourceFile, isCurrentLoad) {
     if (!isCurrentLoad() || files[fileIndex] !== sourceFile) return;
     img._shogaLoadReady = false;
     invalidateViewerImageSwap(img);
-
     if (viewMode !== 'VIEWER' || !dom.viewerContent.contains(img)) {
         img.dataset.loadFailed = 'true';
         return;
@@ -4757,23 +4777,75 @@ function handleViewerImageFailure(img, fileIndex, sourceFile, isCurrentLoad) {
     showImageRetryButton(img, fileIndex);
 }
 
-async function fetchViewerJellyfinImage(img, sourceFile, isCurrentLoad) {
+function createJellyfinViewerRequestPool(getLimit, getPriority) {
+    const pending = [];
+    let active = 0;
+    function pump() {
+        while (active < getLimit() && pending.length) {
+            let best = 0;
+            for (let i = 1; i < pending.length; i++) {
+                if (getPriority(pending[i].img) < getPriority(pending[best].img)) best = i;
+            }
+            const task = pending.splice(best, 1)[0];
+            task.signal.removeEventListener('abort', task.cancel);
+            if (task.signal.aborted) {
+                task.resolve(null);
+                continue;
+            }
+            active++;
+            Promise.resolve().then(() => task.signal.aborted ? null : task.run())
+                .then(task.resolve, task.reject).finally(() => {
+                    active--;
+                    pump();
+                });
+        }
+    }
+    return (img, signal, run) => new Promise((resolve, reject) => {
+        if (signal.aborted) { resolve(null); return; }
+        const task = { img, signal, run, resolve, reject };
+        task.cancel = () => {
+            const index = pending.indexOf(task);
+            if (index >= 0) pending.splice(index, 1);
+            resolve(null);
+        };
+        pending.push(task);
+        signal.addEventListener('abort', task.cancel, { once: true });
+        pump();
+    });
+}
+
+const queueJellyfinViewerRequest = createJellyfinViewerRequestPool(
+    () => isLowEndHardware ? 2 : 3,
+    img => dom.viewerContent.contains(img) ? 0 : 1
+);
+
+async function fetchViewerJellyfinImage(img, sourceFile, isCurrentLoad, fallback = false) {
     img._fetchAbortController?.abort();
     const controller = new AbortController();
     img._fetchAbortController = controller;
     try {
         let blob;
-        for (let attempt = 0; attempt < 2; attempt++) {
+        let reduced = fallback;
+        const baseWidth = isLowEndHardware ? 1920 : 3840;
+        for (let attempt = 0; attempt < 3; attempt++) {
             if (!isCurrentLoad() || controller.signal.aborted) return null;
             try {
-                blob = await jellyfinImageBlob(sourceFile, isLowEndHardware ? 1920 : 3840, controller.signal);
+                blob = await queueJellyfinViewerRequest(img, controller.signal, () =>
+                    isCurrentLoad() ? jellyfinImageBlob(sourceFile, reduced ? Math.ceil(baseWidth / 2) : baseWidth,
+                        controller.signal, { reduced }) : null);
                 break;
             } catch (error) {
                 if (!isCurrentLoad() || controller.signal.aborted) return null;
-                const transient = error?.name === 'AbortError' || error instanceof TypeError ||
-                    (error?.status >= 500 && error?.status <= 599);
-                if (!transient || attempt > 0 || !dom.viewerContent.contains(img)) throw error;
-                await new Promise(resolve => setTimeout(resolve, 250));
+                if (attempt === 2 || !dom.viewerContent.contains(img)) throw error;
+                if (!reduced && error?.code === 'JELLYFIN_IMAGE_TOO_LARGE') {
+                    reduced = true;
+                    continue;
+                }
+                if (!isRetryableJellyfinImageError(error) ||
+                    !await waitForJellyfinImageRetry(controller.signal, error, 300 * (attempt + 1))) {
+                    if (!isCurrentLoad() || controller.signal.aborted) return null;
+                    throw error;
+                }
             }
         }
         if (!blob || !isCurrentLoad() || controller.signal.aborted) return null;
@@ -4812,7 +4884,7 @@ async function recoverViewerImage(img, fileIndex, sourceFile, isCurrentLoad) {
             return;
         }
         if (sourceFile.isJellyfin) {
-            const blobUrl = await fetchViewerJellyfinImage(img, sourceFile, isCurrentLoad);
+            const blobUrl = await fetchViewerJellyfinImage(img, sourceFile, isCurrentLoad, true);
             if (blobUrl && isCurrentLoad()) img.src = blobUrl;
         } else {
             if (!isCurrentLoad()) return;
@@ -5549,7 +5621,6 @@ function switchToGrid(initialScrollTop = null) {
     const leavingViewerOnLowMemory = isLowEndHardware && viewMode === 'VIEWER';
     destroyAllHls();
     if (leavingViewerOnLowMemory) {
-
         currentRenderToken++;
         clearViewerMediaSlots();
         clearMediaCaches();
@@ -5557,6 +5628,7 @@ function switchToGrid(initialScrollTop = null) {
     }
     pointers = []; isPanning = false; isDragging = false; initialDistance = 0;
     viewMode = 'GRID';
+    if (typeof history !== 'undefined') armShogaBackEntry();
     if (isTranscoding) document.getElementById('btn-transcode-cancel')?.click();
     dom.body.dataset.viewMode = 'GRID';
     dom.body.classList.remove('ui-hidden');
@@ -5782,7 +5854,6 @@ function switchToGrid(initialScrollTop = null) {
                 } else {
                     folderFilterText = '';
                     fileFilterText = '';
-                    history.pushState({ view: 'GRID', path: folder.name }, '');
                     dirStack.push(entry);
                     await loadGridDirectory(entry);
                 }
@@ -5812,7 +5883,6 @@ function switchToGrid(initialScrollTop = null) {
     filterSearchNodes(dom.gridArea, '.folder-item', folderFilterText);
     filterSearchNodes(dom.gridArea, '.grid-item', fileFilterText);
     isGridRendered = true;
-
     dom.gridArea.scrollTo({ top: scrollTop, behavior: 'instant' });
     updateGridNavigation();
 }
@@ -6119,7 +6189,7 @@ dom.gridArea.addEventListener('lostpointercapture', endGridPull);
 function switchToViewer() {
     cancelGridGesture();
     for (const controller of activeRemoteThumbnails.values()) controller.abort();
-    if (viewMode !== 'VIEWER') history.pushState({ view: 'VIEWER' }, '');
+    if (typeof history !== 'undefined') armShogaBackEntry();
     pointers = []; isPanning = false; isDragging = false; initialDistance = 0;
     viewMode = 'VIEWER';
     dom.body.dataset.viewMode = 'VIEWER';
@@ -7042,9 +7112,15 @@ function renderViewer() {
             clearViewerSlot(slot);
             return;
         }
+        const rawGroup = getSpreadGroup(targetIndex);
+        const expected = new Set(rawGroup.map(String));
+        const stale = Array.from(slot.children).some(node =>
+            node.classList.contains('shoga-main-media') &&
+            (!expected.has(node.dataset.fileIndex) ||
+                (node.tagName === 'IMG' && node._shogaSourceFile !== files[Number(node.dataset.fileIndex)])));
+        if (stale) clearViewerSlot(slot);
         if (slot.children.length > 0) return;
 
-        const rawGroup = getSpreadGroup(targetIndex);
         let indices = [...rawGroup];
         if (mode === 'SPREAD' && indices.length === 2 && readDir === 'RTL') indices.reverse();
 
@@ -7153,8 +7229,6 @@ function resetTransform(smooth = true) {
 }
 
 function applyContentTransform() {
-
-
     if (currentAnimationId !== null) cancelAnimationFrame(currentAnimationId);
     currentAnimationId = requestAnimationFrame(() => {
         currentAnimationId = null;
@@ -7281,7 +7355,6 @@ function commitNavigation() {
     if (navTimeout === null && pendingIndex === null && viewerNavigationFrame === null) return;
     const targetIdx = pendingIndex;
     cancelViewerNavigation();
-
     if (viewMode !== 'VIEWER' || !Number.isInteger(targetIdx) || targetIdx < 0 || targetIdx >= files.length) return;
 
     let direction = null;
@@ -7369,16 +7442,30 @@ function navigateLogical(logicalDir) {
     }, 350);
 }
 
-window.addEventListener('popstate', (e) => {
+function armShogaBackEntry() {
+    if (!history.state?.shogaBackEntry) history.pushState({ shogaBackEntry: true }, '');
+}
+
+function handleShogaBrowserBack(event) {
+    if (event.state?.shogaBackEntry) return;
     closeAllPanels();
+    if (activeJellyfinFolderController) {
+        ++directoryScanGeneration;
+        cancelJellyfinFolderLoad();
+        hideLoading();
+    }
+    showAlertModal._dismiss?.(false);
     if (viewMode === 'VIEWER') {
         switchToGrid();
     } else if (viewMode === 'GRID' && dirStack.length > 1) {
-        navigateGridParent();
-    } else if (viewMode === 'GRID' && dirStack.length <= 1) {
+        armShogaBackEntry();
+        void navigateGridParent();
+    } else if (viewMode === 'GRID') {
         dom.btnHome.click();
     }
-});
+}
+
+window.addEventListener('popstate', handleShogaBrowserBack);
 
 function cancelActivePointerGestures() {
     if (gridPointer) cancelGridGesture();

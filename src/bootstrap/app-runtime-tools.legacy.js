@@ -137,7 +137,6 @@
         document.head.appendChild(script);
       });
       loaded.set(src, promise);
-
       promise.catch(function () {
         if (loaded.get(src) === promise) loaded.delete(src);
       });
