@@ -1,6 +1,6 @@
-const CACHE_NAME = 'shoga-viewer-v15';
+const CACHE_NAME = 'shoga-viewer-v16';
 const SHELL_ASSETS = [
-    './', './index.html', './manifest.json', './app.js?v=15', './hls.min.js',
+    './', './index.html', './manifest.json', './app.js?v=16', './hls.min.js',
     './src/bootstrap/runtime-bridge.legacy.js', './src/bootstrap/app-adapters.legacy.js',
     './src/bootstrap/app-runtime-tools.legacy.js', './src/bootstrap/app-context.legacy.js',
     './src/bootstrap/app-file-logic.legacy.js', './src/bootstrap/app-task-queue.legacy.js',
@@ -31,7 +31,7 @@ function isStaticAppAsset(url) {
     if (url.origin !== root.origin || !url.pathname.startsWith(root.pathname)) return false;
     const relativePath = url.pathname.slice(root.pathname.length);
     if (!relativePath || relativePath.includes('..') ||
-        (url.search && !(relativePath === 'app.js' && url.search === '?v=15'))) return false;
+        (url.search && !(relativePath === 'app.js' && url.search === '?v=16'))) return false;
     return relativePath === 'index.html' ||
         relativePath === 'manifest.json' ||
         relativePath === 'app.js' ||
@@ -111,7 +111,7 @@ self.addEventListener('fetch', event => {
         const cache = await openAppCache();
         const root = new URL(self.registration.scope);
         const relativePath = url.pathname.slice(root.pathname.length);
-        if (relativePath === 'app.js' && url.search === '?v=15') {
+        if (relativePath === 'app.js' && url.search === '?v=16') {
             const cached = await readAppCache(cache, request);
             if (cached) return cached;
             return fetchAndCache(request, cache, true);
