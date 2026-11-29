@@ -2300,6 +2300,7 @@ async function restoreBookmark(id) {
                             throw new Error('The bookmarked media is no longer present in this Jellyfin folder.');
                         }
                     } else if (res.status === 401) {
+                        clearSavedJellyfinSession(accessToken);
                         jellyfinConfig.accessToken = '';
                         try { localStorage.removeItem('shoga-jf-token'); } catch (_) { }
                         pendingBookmarkRestoreId = id;
@@ -2853,6 +2854,7 @@ let jellyfinConfig = { serverUrl: '', accessToken: '', userId: '' };
 
 const JELLYFIN_LOGIN_HINT_KEY = 'shoga-jf-login-hint';
 const JELLYFIN_AUTO_LOGIN_KEY = 'shoga-jf-auto-login';
+const JELLYFIN_SAVED_SESSION_KEY = 'shoga-jf-session-v1';
 let jellyfinCredentialGeneration = 0;
 let activeJellyfinCredentialLookup = null;
 let jellyfinAutoLoginEnabled = false;
@@ -2874,6 +2876,7 @@ function setJellyfinAutoLogin(enabled) {
     if (!jellyfinAutoLoginEnabled) {
         jellyfinAutoLoginRequested = false;
         cancelJellyfinCredentialLookup();
+        clearSavedJellyfinSession();
     }
     try { localStorage.setItem(JELLYFIN_AUTO_LOGIN_KEY, String(jellyfinAutoLoginEnabled)); } catch (_) { }
     dom.jfAutoLogin?.setAttribute('aria-checked', String(jellyfinAutoLoginEnabled));
@@ -2913,6 +2916,74 @@ function readJellyfinLoginHint() {
         }
     } catch (_) { }
     return null;
+}
+
+function clearSavedJellyfinSession(accessToken = null) {
+    try {
+        if (accessToken !== null) {
+            const saved = JSON.parse(localStorage.getItem(JELLYFIN_SAVED_SESSION_KEY) || 'null');
+            if (saved?.accessToken !== accessToken) return;
+        }
+        localStorage.removeItem(JELLYFIN_SAVED_SESSION_KEY);
+    } catch (_) { }
+}
+
+function isValidJellyfinSession(session) {
+    return !!session && typeof session.serverUrl === 'string' &&
+        normalizeJellyfinLoginUrl(session.serverUrl) === session.serverUrl &&
+        typeof session.username === 'string' && !!session.username &&
+        typeof session.userId === 'string' && !!session.userId &&
+        typeof session.accessToken === 'string' && /^[A-Za-z0-9._~+\/=-]+$/.test(session.accessToken);
+}
+
+function rememberJellyfinSession(session, username) {
+    if (!jellyfinAutoLoginEnabled) return false;
+    const saved = { serverUrl: session.serverUrl, username, userId: session.userId, accessToken: session.accessToken };
+    if (!isValidJellyfinSession(saved)) return false;
+    try {
+        if (localStorage.getItem(JELLYFIN_AUTO_LOGIN_KEY) !== 'true') return false;
+        localStorage.setItem(JELLYFIN_SAVED_SESSION_KEY, JSON.stringify(saved));
+        return true;
+    } catch (_) { return false; }
+}
+
+function readSavedJellyfinSession(hint = readJellyfinLoginHint()) {
+    if (!jellyfinAutoLoginEnabled || !hint) return null;
+    try {
+        if (localStorage.getItem(JELLYFIN_AUTO_LOGIN_KEY) !== 'true') return null;
+        const saved = JSON.parse(localStorage.getItem(JELLYFIN_SAVED_SESSION_KEY) || 'null');
+        if (!isValidJellyfinSession(saved) || saved.serverUrl !== hint.serverUrl ||
+            saved.username !== hint.username) return null;
+        return saved;
+    } catch (_) { return null; }
+}
+
+function finishJellyfinLogin() {
+    dom.jellyfinModal.classList.remove('active');
+    dom.jfPass.value = '';
+    if (pendingBookmarkRestoreId) {
+        const bookmarkId = pendingBookmarkRestoreId;
+        pendingBookmarkRestoreId = null;
+        void restoreBookmark(bookmarkId);
+    } else {
+        void loadJellyfinFolder();
+    }
+}
+
+function resumeSavedJellyfinSession(hint) {
+    if (!hint || normalizeJellyfinLoginUrl(dom.jfUrl.value) !== hint.serverUrl) return false;
+    const username = dom.jfUser.value.trim();
+    if (username && username !== hint.username && username !== jellyfinCredentialId(hint.serverUrl, hint.username)) return false;
+    const saved = readSavedJellyfinSession(hint);
+    if (!saved) return false;
+    cancelJellyfinCredentialLookup();
+    jellyfinAutoLoginRequested = false;
+    dom.jfUser.value = saved.username;
+    lastJellyfinFormUrl = saved.serverUrl;
+    lastJellyfinFormUser = saved.username;
+    jellyfinConfig = { serverUrl: saved.serverUrl, accessToken: saved.accessToken, userId: saved.userId };
+    finishJellyfinLogin();
+    return true;
 }
 
 async function rememberJellyfinLogin(serverUrl, username, password, storePassword = true) {
@@ -3034,6 +3105,8 @@ async function showJellyfinLogin(allowAutoLogin = false) {
     if (hint && !dom.jfUrl.value) dom.jfUrl.value = hint.serverUrl;
     const shouldAutoLogin = allowAutoLogin && jellyfinAutoLoginEnabled && !jellyfinLogoutPending;
     jellyfinAutoLoginRequested = shouldAutoLogin;
+    if (shouldAutoLogin && !activeJellyfinLoginController && !dom.btnJfConnect.disabled &&
+        resumeSavedJellyfinSession(hint)) return;
     const restoration = restoreJellyfinLogin(shouldAutoLogin, shouldAutoLogin);
     const generation = jellyfinCredentialGeneration;
     lastJellyfinFormUrl = normalizeJellyfinLoginUrl(dom.jfUrl.value);
@@ -3471,15 +3544,8 @@ document.getElementById('jf-login-form').addEventListener('submit', async (e) =>
                 if (dom.jellyfinModal.dataset.loginToken !== loginToken || !dom.jellyfinModal.classList.contains('active')) return;
                 jellyfinConfig = { serverUrl: url, accessToken: data.AccessToken, userId: data.User.Id };
                 void rememberJellyfinLogin(url, username, password, !automatic);
-                dom.jellyfinModal.classList.remove('active');
-                dom.jfPass.value = '';
-                if (pendingBookmarkRestoreId) {
-                    const bookmarkId = pendingBookmarkRestoreId;
-                    pendingBookmarkRestoreId = null;
-                    restoreBookmark(bookmarkId);
-                } else {
-                    loadJellyfinFolder();
-                }
+                rememberJellyfinSession(jellyfinConfig, username);
+                finishJellyfinLogin();
                 return;
             } catch (error) {
                 if (!error.retryable || attempt === 1) throw error;
@@ -3760,6 +3826,7 @@ async function loadJellyfinFolder(parentId = null, folderName = 'Jellyfin', grid
             if (!isCurrent() || accessToken !== jellyfinConfig.accessToken || serverUrl !== jellyfinConfig.serverUrl) return false;
             if (!result.response.ok) {
                 if (result.response.status === 401) {
+                    clearSavedJellyfinSession(accessToken);
                     jellyfinConfig.accessToken = '';
                     jellyfinFolderSnapshots.clear();
                     reauthenticate = true;
@@ -3854,7 +3921,7 @@ async function loadJellyfinFolder(parentId = null, folderName = 'Jellyfin', grid
     cancelGridGesture();
     if (reauthenticate) {
         void showJellyfinLogin(false);
-        dom.jfError.textContent = 'Jellyfin session expired (HTTP 401). Sign in again.';
+        dom.jfError.textContent = 'Session expired. Sign in again.';
         dom.jfError.style.display = 'block';
         return false;
     }
