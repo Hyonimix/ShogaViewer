@@ -694,6 +694,69 @@ body[data-view-mode="GRID"] #btn-scroll-top.is-visible {
     background: rgba(255, 255, 255, 0.15);
 }
 
+
+#jf-auto-login {
+    align-self: flex-start;
+    padding: 4px 0;
+    margin: 0 0 10px;
+    min-width: 0;
+    gap: 7px;
+    color: var(--text-secondary);
+    background: transparent;
+    border: none;
+    font-size: 0.7rem;
+    letter-spacing: 0.5px;
+    transition: color 0.2s ease;
+}
+#jf-auto-login[aria-checked="true"] { color: var(--text-primary); }
+.jf-auto-login-track {
+    position: relative;
+    width: 28px;
+    height: 16px;
+    flex: 0 0 auto;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.08);
+    transition: background-color 0.25s ease, border-color 0.25s ease;
+}
+.jf-auto-login-track::after {
+    content: "";
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    left: 2px;
+    top: 2px;
+    border-radius: 50%;
+    background: var(--text-secondary);
+    transition: transform 0.25s ease, background-color 0.25s ease;
+}
+#jf-auto-login[aria-checked="true"] .jf-auto-login-track {
+    background: var(--accent);
+    border-color: var(--accent);
+}
+#jf-auto-login[aria-checked="true"] .jf-auto-login-track::after {
+    transform: translateX(12px);
+    background: #fff;
+}
+#jf-auto-login:focus-visible, .jf-logout-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+.grid-title-with-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+.jf-logout-btn {
+    width: 28px;
+    height: 28px;
+    flex: 0 0 auto;
+    padding: 6px;
+}
+@media (prefers-reduced-motion: reduce) {
+    #jf-auto-login, .jf-auto-login-track, .jf-auto-login-track::after, .jf-logout-btn { transition: none; }
+}
+
 .header-controls-wrapper {
     display: flex;
     align-items: center;
@@ -1408,14 +1471,15 @@ body.animating #viewer-content { transition: transform 0.25s ease-out; }
 <div id="jellyfin-modal" class="modal-overlay">
     <div class="modal-content">
         <div class="panel-title" style="font-size: 0.9rem; color: var(--text-primary); border: none;">JELLYFIN CONNECTION</div>
-        <form id="jf-login-form" style="display: flex; flex-direction: column; margin: 0; padding: 0;">
+        <form id="jf-login-form" method="post" autocomplete="on" style="display: flex; flex-direction: column; margin: 0; padding: 0;">
             <input type="url" id="jf-url" autocomplete="url" placeholder="Server URL (e.g., http://192.168.1.100:8096)" style="width:100%; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:10px; color:var(--text-primary); font-size:0.8rem; outline:none; margin-bottom:10px;" required>
-            <input type="text" id="jf-user" autocomplete="username" placeholder="Username" style="width:100%; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:10px; color:var(--text-primary); font-size:0.8rem; outline:none; margin-bottom:10px;" required>
-            <input type="password" id="jf-pass" autocomplete="current-password" placeholder="Password" style="width:100%; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:10px; color:var(--text-primary); font-size:0.8rem; outline:none; margin-bottom:12px;" required>
+            <input type="text" id="jf-user" name="username" autocomplete="username" placeholder="Username" style="width:100%; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:10px; color:var(--text-primary); font-size:0.8rem; outline:none; margin-bottom:10px;" required>
+            <input type="password" id="jf-pass" name="password" autocomplete="current-password" placeholder="Password" style="width:100%; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:10px; color:var(--text-primary); font-size:0.8rem; outline:none; margin-bottom:12px;" required>
+            <button type="button" id="jf-auto-login" role="switch" aria-checked="false" aria-label="Auto login"><span class="jf-auto-login-track" aria-hidden="true"></span><span>AUTO LOGIN</span></button>
             <div id="jf-error" style="color:#ef4444; font-size:0.75rem; margin-bottom:10px; display:none;"></div>
             <div class="button-group">
                 <button type="button" id="btn-jf-cancel">CANCEL</button>
-                <button type="submit" id="btn-jf-connect" style="background:var(--accent); color:#fff; border-color:var(--accent);">CONNECT</button>
+                <button type="submit" id="btn-jf-connect" disabled style="background:var(--accent); color:#fff; border-color:var(--accent);">CONNECT</button>
             </div>
         </form>
     </div>

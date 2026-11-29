@@ -339,10 +339,12 @@ let initialDistance = 0, initialZoom = 1;
 let lastTap = 0;
 let lastSingleTapTime = 0;
 let singleTapTimeout = null;
+let viewerTapGeneration = 0;
 
 let navTimeout = null;
 let pendingIndex = null;
-let adjacentSlotTimer = null;
+let viewerNavigationFrame = null;
+let viewerNavigationGeneration = 0;
 
 let upscaleDebounceTimer = null;
 let currentRenderToken = 0;
@@ -992,9 +994,6 @@ const dom = {
 
 dom.btnSave.style.display = 'none';
 
-const savedJfUrl = localStorage.getItem('shoga-jf-url');
-if (savedJfUrl) dom.jfUrl.value = savedJfUrl;
-
 const __swipeStyle = document.createElement('style');
 __swipeStyle.textContent = `
     html, body { overscroll-behavior-x: none !important; }
@@ -1163,8 +1162,10 @@ dom.btnScrollTop?.addEventListener('click', event => {
 });
 
 function switchToIdle() {
+    cancelGridGesture();
+    cancelViewerInteraction();
     cancelUpscalePreloading();
-    pointers = []; isPanning = false; isDragging = false; isGridSwiping = false; isGridPulling = false; initialDistance = 0;
+    pointers = []; isPanning = false; isDragging = false; initialDistance = 0;
     viewMode = 'IDLE';
     if (isTranscoding) document.getElementById('btn-transcode-cancel')?.click();
     dom.body.dataset.viewMode = 'IDLE';
@@ -1816,7 +1817,8 @@ async function renderRecents() {
         btn.style.fontSize = '0.75rem';
         btn.addEventListener('click', async () => {
             dom.openDropdown.classList.remove('active');
-            if (await verifyPermission(item.handle)) {
+            const selectionGeneration = beginLocalMediaSelection();
+            if (await verifyPermission(item.handle) && selectionGeneration === directoryScanGeneration) {
                 dirStack = [{ handle: item.handle, name: item.name }];
                 await processDirectoryHandle(item.handle, item.name);
             }
@@ -2052,7 +2054,7 @@ async function restoreBookmark(id) {
                         pendingBookmarkRestoreId = id;
                         closeAllPanels();
                         switchToIdle();
-                        dom.jellyfinModal.classList.add('active');
+                        void showJellyfinLogin(true);
                         return;
                     }
                     const { serverUrl, accessToken, userId } = jellyfinConfig;
@@ -2062,6 +2064,7 @@ async function restoreBookmark(id) {
                     const { response: res, data } = await jellyfinFetchJson(url, {
                         headers: { Authorization: jellyfinAuthorization(accessToken) }
                     });
+                    if (accessToken !== jellyfinConfig.accessToken || serverUrl !== jellyfinConfig.serverUrl) return;
                     if (res.ok && Array.isArray(data?.Items)) {
                         const newFolders = [];
                         const newFiles = [];
@@ -2101,7 +2104,7 @@ async function restoreBookmark(id) {
                         pendingBookmarkRestoreId = id;
                         closeAllPanels();
                         switchToIdle();
-                        dom.jellyfinModal.classList.add('active');
+                        showJellyfinLogin();
                         return;
                     } else {
                         await showAlertModal('ERROR', 'Folder not found or access denied on the Jellyfin server.');
@@ -2222,7 +2225,6 @@ async function restoreBookmark(id) {
     clearMediaCaches();
 
     resetLightweightPreloadState();
-    isLightweightPreloading = false;
 
     files = restoredFiles;
     currentTitle = bk.state.title;
@@ -2481,10 +2483,8 @@ dom.btnSave.addEventListener('click', (e) => {
 });
 
 dom.btnHome.addEventListener('click', () => {
-    ++directoryScanGeneration;
-    hideLoading();
-    ++jellyfinFolderGeneration;
-    activeJellyfinFolderController?.abort();
+    beginLocalMediaSelection();
+    pendingBookmarkRestoreId = null;
     dom.openDropdown.classList.remove('active');
     destroyAllHls();
     currentFolders = [];
@@ -2494,7 +2494,6 @@ dom.btnHome.addEventListener('click', () => {
     clearMediaCaches();
 
     resetLightweightPreloadState();
-    isLightweightPreloading = false;
 
     currentTitle = 'Shoga Viewer';
     document.title = currentTitle;
@@ -2506,17 +2505,23 @@ dom.btnHome.addEventListener('click', () => {
 });
 
 dom.btnOpenFiles.addEventListener('click', () => {
-    ++directoryScanGeneration;
-    hideLoading();
+    beginLocalMediaSelection();
     dom.openDropdown.classList.remove('active');
-    dirStack = [];
-    currentFolders = [];
     dom.fallbackInputFiles.click();
 });
 
 let directoryScanGeneration = 0;
+function beginLocalMediaSelection() {
+    cancelGridGesture();
+    const generation = ++directoryScanGeneration;
+    cancelJellyfinFolderLoad();
+    hideLoading();
+    return generation;
+}
+
 async function processDirectoryHandle(handle, titleOverride = null, gridScrollTop = 0) {
     const scanGeneration = ++directoryScanGeneration;
+    cancelJellyfinFolderLoad();
     showLoading('SCANNING DIRECTORY', 'Preparing...');
     try {
         const fileList = [];
@@ -2551,14 +2556,14 @@ async function processDirectoryHandle(handle, titleOverride = null, gridScrollTo
         }
         if (scanGeneration !== directoryScanGeneration) return;
         currentFolders = newFolders;
-        processFileList(fileList, titleOverride || handle.name, gridScrollTop);
+        processFileList(fileList, titleOverride || handle.name, gridScrollTop, true);
     } finally {
         if (scanGeneration === directoryScanGeneration) hideLoading();
     }
 }
 
 async function handleDirectoryPicker() {
-    const pickerGeneration = ++directoryScanGeneration;
+    const pickerGeneration = beginLocalMediaSelection();
     try {
         const handle = await window.showDirectoryPicker();
         if (pickerGeneration !== directoryScanGeneration) return;
@@ -2579,35 +2584,166 @@ async function handleDirectoryPicker() {
 }
 
 dom.btnOpenDir.addEventListener('click', () => {
-    ++directoryScanGeneration;
-    hideLoading();
     dom.openDropdown.classList.remove('active');
     if (window.showDirectoryPicker) {
         handleDirectoryPicker();
     } else {
-        dirStack = [];
-        currentFolders = [];
+        beginLocalMediaSelection();
         dom.fallbackInputDir.click();
     }
 });
 
 let jellyfinConfig = { serverUrl: '', accessToken: '', userId: '' };
 
+const JELLYFIN_LOGIN_HINT_KEY = 'shoga-jf-login-hint';
+const JELLYFIN_AUTO_LOGIN_KEY = 'shoga-jf-auto-login';
+let jellyfinCredentialGeneration = 0;
+let jellyfinAutoLoginEnabled = false;
+let jellyfinAutoSubmitting = false;
+let jellyfinLogoutPending = false;
+
+try { jellyfinAutoLoginEnabled = localStorage.getItem(JELLYFIN_AUTO_LOGIN_KEY) === 'true'; } catch (_) { }
+
+function setJellyfinAutoLogin(enabled) {
+    jellyfinAutoLoginEnabled = !!enabled;
+    try { localStorage.setItem(JELLYFIN_AUTO_LOGIN_KEY, String(jellyfinAutoLoginEnabled)); } catch (_) { }
+    dom.jfAutoLogin?.setAttribute('aria-checked', String(jellyfinAutoLoginEnabled));
+}
+
+function normalizeJellyfinLoginUrl(rawUrl) {
+    try {
+        const parsed = new URL(String(rawUrl || '').trim());
+        if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password ||
+            parsed.search || parsed.hash) return '';
+        return parsed.href.replace(/\/+$/, '');
+    } catch (_) {
+        return '';
+    }
+}
+
+function jellyfinCredentialName(serverUrl) {
+    return 'Shoga Viewer — ' + serverUrl;
+}
+
+function readJellyfinLoginHint() {
+    try {
+        const hint = JSON.parse(localStorage.getItem(JELLYFIN_LOGIN_HINT_KEY) || 'null');
+        if (hint && typeof hint.username === 'string' && hint.username &&
+            typeof hint.serverUrl === 'string' && normalizeJellyfinLoginUrl(hint.serverUrl) === hint.serverUrl) {
+            return { serverUrl: hint.serverUrl, username: hint.username };
+        }
+    } catch (_) { }
+    return null;
+}
+
+async function rememberJellyfinLogin(serverUrl, username, password, storePassword = true) {
+    try {
+        localStorage.setItem('shoga-jf-url', serverUrl);
+        localStorage.setItem(JELLYFIN_LOGIN_HINT_KEY, JSON.stringify({ serverUrl, username }));
+    } catch (_) { }
+
+    if (!storePassword || typeof PasswordCredential !== 'function' || !navigator.credentials?.store || !password) return;
+    try {
+        await navigator.credentials.store(new PasswordCredential({
+            id: username, password, name: jellyfinCredentialName(serverUrl)
+        }));
+    } catch (_) {
+
+    }
+}
+
+function initializeJellyfinLoginFields() {
+    const hint = readJellyfinLoginHint();
+    let savedUrl = '';
+    try { savedUrl = localStorage.getItem('shoga-jf-url') || ''; } catch (_) { }
+    if (savedUrl) dom.jfUrl.value = savedUrl;
+    if (hint && normalizeJellyfinLoginUrl(dom.jfUrl.value) === hint.serverUrl && !dom.jfUser.value) {
+        dom.jfUser.value = hint.username;
+    }
+}
+
+async function restoreJellyfinLogin(verifyFilled = false) {
+    const generation = ++jellyfinCredentialGeneration;
+    const hint = readJellyfinLoginHint();
+    if (!hint || normalizeJellyfinLoginUrl(dom.jfUrl.value) !== hint.serverUrl ||
+        (dom.jfUser.value && dom.jfUser.value.trim() !== hint.username)) return false;
+    if (!dom.jfUser.value) dom.jfUser.value = hint.username;
+    const previousPassword = dom.jfPass.value;
+    if ((previousPassword && !verifyFilled) || typeof PasswordCredential !== 'function' || !navigator.credentials?.get) return false;
+    const url = dom.jfUrl.value;
+    const username = dom.jfUser.value;
+    try {
+        const credential = await navigator.credentials.get({ password: true, mediation: 'silent' });
+        if (generation !== jellyfinCredentialGeneration || !dom.jellyfinModal.classList.contains('active') ||
+            dom.jfUrl.value !== url || dom.jfUser.value !== username || dom.jfPass.value !== previousPassword) return false;
+
+        if (credential?.type === 'password' && credential.id === hint.username &&
+            credential.name === jellyfinCredentialName(hint.serverUrl) &&
+            typeof credential.password === 'string' && credential.password &&
+            (!previousPassword || previousPassword === credential.password)) {
+            dom.jfPass.value = credential.password;
+            return true;
+        }
+    } catch (_) {
+
+    }
+    return false;
+}
+
+async function showJellyfinLogin(allowAutoLogin = false) {
+    dom.jellyfinModal.classList.add('active');
+    const shouldAutoLogin = allowAutoLogin && jellyfinAutoLoginEnabled && !jellyfinLogoutPending;
+    const restoration = restoreJellyfinLogin(shouldAutoLogin);
+    const generation = jellyfinCredentialGeneration;
+    lastJellyfinFormUrl = normalizeJellyfinLoginUrl(dom.jfUrl.value);
+    lastJellyfinFormUser = dom.jfUser.value.trim();
+    if (!await restoration || !shouldAutoLogin || !jellyfinAutoLoginEnabled || jellyfinLogoutPending ||
+        generation !== jellyfinCredentialGeneration || activeJellyfinLoginController ||
+        !dom.jellyfinModal.classList.contains('active') || dom.btnJfConnect.disabled) return;
+
+    const form = dom.btnJfConnect.form;
+    if (!form?.requestSubmit) return;
+    jellyfinAutoSubmitting = true;
+    try { form.requestSubmit(dom.btnJfConnect); } catch (_) { }
+    finally { jellyfinAutoSubmitting = false; }
+}
+
+initializeJellyfinLoginFields();
+dom.jfAutoLogin?.setAttribute('aria-checked', String(jellyfinAutoLoginEnabled));
+dom.jfAutoLogin?.addEventListener('click', () => setJellyfinAutoLogin(!jellyfinAutoLoginEnabled));
+let lastJellyfinFormUrl = normalizeJellyfinLoginUrl(dom.jfUrl.value);
+let lastJellyfinFormUser = dom.jfUser.value.trim();
+function handleJellyfinLoginFieldChange() {
+    ++jellyfinCredentialGeneration;
+    const url = normalizeJellyfinLoginUrl(dom.jfUrl.value);
+    const username = dom.jfUser.value.trim();
+    if (url !== lastJellyfinFormUrl || username !== lastJellyfinFormUser) {
+        dom.jfPass.value = '';
+    }
+    lastJellyfinFormUrl = url;
+    lastJellyfinFormUser = username;
+}
+dom.jfUrl.addEventListener('input', handleJellyfinLoginFieldChange);
+dom.jfUser.addEventListener('input', handleJellyfinLoginFieldChange);
+dom.jfPass.addEventListener('input', () => { ++jellyfinCredentialGeneration; });
+
 dom.btnOpenJellyfin.addEventListener('click', () => {
     dom.openDropdown.classList.remove('active');
     if (jellyfinConfig.accessToken) {
         loadJellyfinFolder();
     } else {
-        dom.jellyfinModal.classList.add('active');
+        void showJellyfinLogin(true);
     }
 });
 
 let activeJellyfinLoginController = null;
 dom.btnJfCancel.addEventListener('click', () => {
+    ++jellyfinCredentialGeneration;
+    dom.jfPass.value = '';
     activeJellyfinLoginController?.abort();
     activeJellyfinLoginController = null;
-    dom.btnJfConnect.disabled = false;
-    dom.btnJfConnect.textContent = 'CONNECT';
+    dom.btnJfConnect.disabled = jellyfinLogoutPending;
+    dom.btnJfConnect.textContent = jellyfinLogoutPending ? 'LOGGING OUT...' : 'CONNECT';
     dom.jellyfinModal.dataset.loginToken = 'cancelled-' + Date.now();
     dom.jellyfinModal.classList.remove('active');
     dom.jfError.style.display = 'none';
@@ -2774,6 +2910,9 @@ function jellyfinNativeMediaUrl(url, file, preferMp4 = false) {
 
 document.getElementById('jf-login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (jellyfinLogoutPending || !dom.jellyfinModal.classList.contains('active')) return;
+    const automatic = jellyfinAutoSubmitting;
+    ++jellyfinCredentialGeneration;
     const rawUrl = dom.jfUrl.value.trim().replace(/\/+$/, '');
     const username = dom.jfUser.value.trim();
     const password = dom.jfPass.value;
@@ -2834,8 +2973,9 @@ document.getElementById('jf-login-form').addEventListener('submit', async (e) =>
                 if (!data?.AccessToken || !data?.User?.Id) throw new Error('Jellyfin returned an incomplete sign-in response.');
                 if (dom.jellyfinModal.dataset.loginToken !== loginToken || !dom.jellyfinModal.classList.contains('active')) return;
                 jellyfinConfig = { serverUrl: url, accessToken: data.AccessToken, userId: data.User.Id };
-                localStorage.setItem('shoga-jf-url', url);
+                void rememberJellyfinLogin(url, username, password, !automatic);
                 dom.jellyfinModal.classList.remove('active');
+                dom.jfPass.value = '';
                 if (pendingBookmarkRestoreId) {
                     const bookmarkId = pendingBookmarkRestoreId;
                     pendingBookmarkRestoreId = null;
@@ -2873,15 +3013,98 @@ document.getElementById('jf-login-form').addEventListener('submit', async (e) =>
     }
 });
 
+dom.btnJfConnect.disabled = false;
+
+async function revokeJellyfinSession(serverUrl, accessToken) {
+    if (!serverUrl || !accessToken) return true;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+        const response = await fetch(serverUrl + '/Sessions/Logout', {
+            method: 'POST',
+            headers: { Authorization: jellyfinAuthorization(accessToken) },
+            credentials: 'omit',
+            cache: 'no-store',
+            redirect: 'error',
+            signal: controller.signal,
+        });
+        return response.ok || response.status === 401;
+    } catch (_) {
+        return false;
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+async function logoutJellyfin() {
+    if (jellyfinLogoutPending || viewMode !== 'GRID' || !dirStack[dirStack.length - 1]?.isJellyfin) return;
+    const { serverUrl, accessToken } = jellyfinConfig;
+    jellyfinLogoutPending = true;
+    setJellyfinAutoLogin(false);
+    dom.btnJfCancel.click();
+    jellyfinConfig = { serverUrl: '', accessToken: '', userId: '' };
+    try { localStorage.removeItem('shoga-jf-token'); } catch (_) { }
+    ++currentRenderToken;
+    for (const file of files) {
+        if (file.isJellyfin) file.accessToken = '';
+    }
+    files = [];
+    pendingBookmarkRestoreId = null;
+    folderFilterText = '';
+    fileFilterText = '';
+    dom.btnHome.click();
+    dom.btnJfConnect.disabled = true;
+    dom.btnJfConnect.textContent = 'LOGGING OUT...';
+    void showJellyfinLogin(false);
+    let revoked = false;
+    try {
+        revoked = await revokeJellyfinSession(serverUrl, accessToken);
+    } finally {
+        jellyfinLogoutPending = false;
+        dom.btnJfConnect.disabled = false;
+        dom.btnJfConnect.textContent = 'CONNECT';
+    }
+    if (!revoked && dom.jellyfinModal.classList.contains('active')) {
+        dom.jfError.textContent = 'Disconnected locally. Jellyfin could not confirm server logout.';
+        dom.jfError.style.display = 'block';
+    }
+}
+
+function createJellyfinLogoutButton() {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'subtle-icon-btn jf-logout-btn';
+    button.title = 'Log out of Jellyfin';
+    button.setAttribute('aria-label', button.title);
+    button.innerHTML = '<svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M10 17l5-5-5-5M15 12H3M14 3h5a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-5"></path></svg>';
+    button.addEventListener('click', event => {
+        event.stopPropagation();
+        void logoutJellyfin();
+    });
+    return button;
+}
+
 let jellyfinFolderGeneration = 0;
 let activeJellyfinFolderController = null;
+function cancelJellyfinFolderLoad() {
+    ++jellyfinFolderGeneration;
+    const previous = activeJellyfinFolderController;
+    activeJellyfinFolderController = null;
+    previous?.abort();
+}
+
 async function loadJellyfinFolder(parentId = null, folderName = 'Jellyfin', gridScrollTop = 0) {
+    if (jellyfinLogoutPending) return;
+    if (!jellyfinConfig.accessToken) {
+        void showJellyfinLogin(false);
+        return;
+    }
     cancelUpscalePreloading();
     ++directoryScanGeneration;
-    activeJellyfinFolderController?.abort();
+    cancelJellyfinFolderLoad();
     const folderController = new AbortController();
     activeJellyfinFolderController = folderController;
-    const loadGeneration = ++jellyfinFolderGeneration;
+    const loadGeneration = jellyfinFolderGeneration;
     showLoading('CONNECTING JELLYFIN', 'Fetching items...');
     try {
         const { serverUrl, accessToken, userId } = jellyfinConfig;
@@ -2896,7 +3119,7 @@ async function loadJellyfinFolder(parentId = null, folderName = 'Jellyfin', grid
         if (!res.ok) {
             if (res.status === 401) {
                 jellyfinConfig.accessToken = '';
-                dom.jellyfinModal.classList.add('active');
+                showJellyfinLogin();
                 return;
             }
             throw jellyfinHttpError(res, 'item listing');
@@ -2934,6 +3157,9 @@ async function loadJellyfinFolder(parentId = null, folderName = 'Jellyfin', grid
             }
         });
 
+        if (viewMode === 'VIEWER') cancelViewerInteraction();
+
+        clearMediaCaches();
         currentFolders = newFolders;
         files = newFiles.sort(fileSortFn);
         currentIndex = 0;
@@ -2941,7 +3167,6 @@ async function loadJellyfinFolder(parentId = null, folderName = 'Jellyfin', grid
         isSingleFileMode = false;
 
         resetLightweightPreloadState();
-        isLightweightPreloading = false;
 
         if (!parentId) {
             dirStack = [{ isJellyfin: true, id: null, name: 'Jellyfin' }];
@@ -2974,20 +3199,25 @@ async function loadJellyfinFolder(parentId = null, folderName = 'Jellyfin', grid
 }
 
 const handleFileInput = (e) => {
-    if (e.target.files.length > 0) {
-        ++directoryScanGeneration;
-        ++jellyfinFolderGeneration;
-        activeJellyfinFolderController?.abort();
-        showLoading('READING FILES', 'Processing input...');
-        const filesArr = Array.from(e.target.files);
+    const selectedFiles = Array.from(e.target.files || []);
+    e.target.value = '';
+    const mediaFiles = selectedFiles.filter(isSupportedMediaFile);
+    if (!mediaFiles.length) return;
+
+    beginLocalMediaSelection();
+    showLoading('READING FILES', 'Processing input...');
+    try {
+
+        dirStack = [];
+        currentFolders = [];
         let title = 'Shoga Viewer';
-        if (filesArr[0].webkitRelativePath) {
-            title = filesArr[0].webkitRelativePath.split('/')[0] || title;
+        if (selectedFiles[0].webkitRelativePath) {
+            title = selectedFiles[0].webkitRelativePath.split('/')[0] || title;
         }
-        processFileList(filesArr.filter(f => isSupportedMediaFile(f)), title);
+        processFileList(mediaFiles, title);
+    } finally {
         hideLoading();
     }
-    e.target.value = '';
 };
 dom.fallbackInputFiles.addEventListener('change', handleFileInput);
 dom.fallbackInputDir.addEventListener('change', handleFileInput);
@@ -4788,13 +5018,13 @@ function applyUpscaleOverlays() {
     });
 }
 
-function processFileList(fileList, title, gridScrollTop = 0) {
+function processFileList(fileList, title, gridScrollTop = 0, showEmptyDirectory = false) {
+    if (viewMode === 'VIEWER') cancelViewerInteraction();
     cancelUpscalePreloading();
     destroyAllHls();
     clearMediaCaches();
 
     resetLightweightPreloadState();
-    isLightweightPreloading = false;
 
     files = fileList.sort(fileSortFn);
 
@@ -4817,24 +5047,27 @@ function processFileList(fileList, title, gridScrollTop = 0) {
         document.title = currentTitle;
     }
 
-    if (files.length > 0 || currentFolders.length > 0) {
+    const hasEntries = files.length > 0 || currentFolders.length > 0;
+    if (hasEntries || showEmptyDirectory) {
         dom.idleScreen.style.display = 'none';
         const idleTitle = dom.idleScreen.querySelector('h1');
         const idleDesc = dom.idleScreen.querySelector('p');
         if (idleTitle) idleTitle.textContent = 'SHOGA';
         if (idleDesc) idleDesc.textContent = 'VISUAL INTELLIGENCE ENGINE';
 
-        if (pendingBookmarkRestoreId) {
+        if (pendingBookmarkRestoreId && hasEntries) {
             const id = pendingBookmarkRestoreId;
             pendingBookmarkRestoreId = null;
             restoreBookmark(id);
         } else {
+            pendingBookmarkRestoreId = null;
             switchToGrid(gridScrollTop);
         }
     }
 }
 
-function loadGridDirectory(entry, scrollTop = 0) {
+function loadGridDirectory(entry, scrollTop = 0, preserveGesture = false) {
+    if (!preserveGesture) cancelGridGesture();
     return entry.isJellyfin ? loadJellyfinFolder(entry.id, entry.name, scrollTop) :
         processDirectoryHandle(entry.handle, entry.name, scrollTop);
 }
@@ -4860,7 +5093,11 @@ function takeGridThumbnail(thumbnails, file) {
 }
 
 function switchToGrid(initialScrollTop = null) {
-    if (viewMode === 'VIEWER') cancelUpscalePreloading();
+    if (gridPointer || gridGestureDirectoryGeneration !== directoryScanGeneration) cancelGridGesture();
+    if (viewMode === 'VIEWER') {
+        cancelViewerInteraction();
+        cancelUpscalePreloading();
+    }
     const leavingViewerOnLowMemory = isLowEndHardware && viewMode === 'VIEWER';
     destroyAllHls();
     if (leavingViewerOnLowMemory) {
@@ -4870,7 +5107,7 @@ function switchToGrid(initialScrollTop = null) {
         clearMediaCaches();
         releaseDeferredBlobUrls();
     }
-    pointers = []; isPanning = false; isDragging = false; isGridSwiping = false; isGridPulling = false; initialDistance = 0;
+    pointers = []; isPanning = false; isDragging = false; initialDistance = 0;
     viewMode = 'GRID';
     if (isTranscoding) document.getElementById('btn-transcode-cancel')?.click();
     dom.body.dataset.viewMode = 'GRID';
@@ -4911,6 +5148,10 @@ function switchToGrid(initialScrollTop = null) {
     titleSpan.style.letterSpacing = '1px';
     titleSpan.style.fontWeight = '600';
     titleSpan.style.paddingLeft = '5px';
+    if (dirStack[dirStack.length - 1]?.isJellyfin) {
+        titleSpan.className = 'grid-title-with-action';
+        titleSpan.prepend(createJellyfinLogoutButton());
+    }
     headerContainer.appendChild(titleSpan);
 
     const controlsWrapper = document.createElement('div');
@@ -5041,7 +5282,6 @@ function switchToGrid(initialScrollTop = null) {
                 clearMediaCaches();
 
                 resetLightweightPreloadState();
-                isLightweightPreloading = false;
 
                 isGridRendered = false;
                 switchToGrid();
@@ -5078,7 +5318,8 @@ function switchToGrid(initialScrollTop = null) {
             folderItem.dataset.search = folder.name.toLowerCase();
 
             folderItem.innerHTML = `<svg viewBox="0 0 24 24" width="18" height="18" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg> <span>${escapeHtml(folder.name)}</span>`;
-            folderItem.addEventListener('click', async () => {
+            folderItem.addEventListener('click', async (event) => {
+                if (event.detail !== 0 && Math.hypot(event.clientX - gridClickStartX, event.clientY - gridClickStartY) > 10) return;
                 if (dirStack.length > 0) {
                     dirStack[dirStack.length - 1].scrollTop = dom.gridArea.scrollTop;
                     dirStack[dirStack.length - 1].folderFilterText = folderFilterText;
@@ -5153,76 +5394,129 @@ let gridSwipeStartY = 0;
 let gridSwipeStartTime = 0;
 let isGridSwiping = false;
 
-let gridTicking = false;
+let gridPointer = null;
+let gridGestureFrame = null;
+let gridGestureTimer = null;
+let gridGestureGeneration = 0;
+let gridGestureDirectoryGeneration = 0;
+
+function releaseGridPointer() {
+    const pointer = gridPointer;
+    gridPointer = null;
+    try {
+        if (pointer?.target.hasPointerCapture(pointer.pointerId)) {
+            pointer.target.releasePointerCapture(pointer.pointerId);
+        }
+    } catch (_) { }
+}
+
+function cancelGridGesture() {
+    ++gridGestureGeneration;
+    if (gridGestureFrame !== null) cancelAnimationFrame(gridGestureFrame);
+    if (gridGestureTimer !== null) clearTimeout(gridGestureTimer);
+    gridGestureFrame = null;
+    gridGestureTimer = null;
+    releaseGridPointer();
+    isGridSwiping = false;
+    isGridPulling = false;
+    gridPtrDistance = 0;
+    dom.gridArea.classList.remove('pulling');
+    dom.gridArea.style.transform = '';
+    dom.gridArea.style.transition = '';
+    dom.ptrIndicator.style.opacity = 0;
+    dom.ptrIndicator.style.display = 'none';
+    dom.ptrIndicator.style.transform = 'translateX(-50%) rotate(0deg)';
+    dom.ptrIndicator.style.transition = '';
+    gridGestureDirectoryGeneration = directoryScanGeneration;
+}
+
+function isCurrentGridGesture(generation) {
+    return generation === gridGestureGeneration && viewMode === 'GRID' &&
+        gridGestureDirectoryGeneration === directoryScanGeneration;
+}
+
+function scheduleGridGestureTimeout(generation, callback, delay) {
+    if (gridGestureTimer !== null) clearTimeout(gridGestureTimer);
+    gridGestureTimer = setTimeout(() => {
+        if (generation !== gridGestureGeneration) return;
+        gridGestureTimer = null;
+        if (!isCurrentGridGesture(generation)) {
+            cancelGridGesture();
+            return;
+        }
+        callback();
+    }, delay);
+}
+
 function updateGridUI() {
-    if (isGridSwiping && dirStack.length > 1 && !isGridPulling) {
-        const dx = pointers[0]?.clientX - gridSwipeStartX || 0;
-        if (dx > 10) dom.gridArea.style.transform = `translateX(${(dx - 10) * 0.65}px)`;
+    if (isGridSwiping && dirStack.length > 1 && !isGridPulling && gridPointer) {
+        const dx = gridPointer.clientX - gridSwipeStartX;
+        dom.gridArea.style.transform = dx > 10 ? `translateX(${(dx - 10) * 0.65}px)` : '';
     } else if (isGridPulling) {
         dom.gridArea.style.transform = `translateY(${gridPtrDistance}px)`;
         dom.ptrIndicator.style.opacity = Math.min(gridPtrDistance / GRID_PTR_THRESHOLD, 1);
         dom.ptrIndicator.style.transform = `translateX(-50%) rotate(${gridPtrDistance * 2}deg)`;
     }
-    gridTicking = false;
+}
+
+function scheduleGridUI() {
+    if (gridGestureFrame !== null) return;
+    const generation = gridGestureGeneration;
+    gridGestureFrame = requestAnimationFrame(() => {
+        if (generation !== gridGestureGeneration) return;
+        gridGestureFrame = null;
+        if (isCurrentGridGesture(generation)) updateGridUI();
+    });
 }
 
 dom.gridArea.addEventListener('pointerdown', (e) => {
+    if (viewMode !== 'GRID' || e.button !== 0 || e.isPrimary === false || gridPointer ||
+        e.target.closest('button, input, select, textarea, a, [contenteditable="true"]')) return;
     if (dom.bookmarksPanel.classList.contains('active')) {
         const rect = dom.bookmarksPanel.getBoundingClientRect();
         if (e.clientX >= rect.left - 300) return;
     }
-    if (viewMode === 'GRID') {
-        if (dom.gridArea.scrollTop <= 0) {
-            isGridPulling = true;
-            gridPtrStartY = e.clientY;
-            gridPtrDistance = 0;
-        }
-        if (dirStack.length > 1) {
-            isGridSwiping = true;
-            gridSwipeStartX = e.clientX;
-            gridSwipeStartY = e.clientY;
-            gridSwipeStartTime = Date.now();
-            dom.gridArea.style.transition = 'none';
-            try { e.target.setPointerCapture(e.pointerId); } catch (err) { }
-        }
-        const existingIdx = pointers.findIndex(p => p.pointerId === e.pointerId);
-        if (existingIdx !== -1) {
-            pointers[existingIdx] = e;
-        } else {
-            pointers.push(e);
-        }
+    if (dom.gridArea.scrollTop > 0 && dirStack.length <= 1) return;
+    cancelGridGesture();
+    gridPointer = { pointerId: e.pointerId, clientX: e.clientX, target: e.target };
+    if (dom.gridArea.scrollTop <= 0) {
+        isGridPulling = true;
+        gridPtrStartY = e.clientY;
+    }
+    if (dirStack.length > 1) {
+        isGridSwiping = true;
+        gridSwipeStartX = e.clientX;
+        gridSwipeStartY = e.clientY;
+        gridSwipeStartTime = Date.now();
+        dom.gridArea.style.transition = 'none';
+        try { e.target.setPointerCapture(e.pointerId); } catch (_) { }
     }
 });
 
 dom.gridArea.addEventListener('pointermove', (e) => {
-    if (viewMode !== 'GRID') return;
-    const existingIdx = pointers.findIndex(p => p.pointerId === e.pointerId);
-    if (existingIdx !== -1) {
-        pointers[existingIdx] = e;
-    } else {
-        pointers.push(e);
-    }
+    if (!gridPointer || e.pointerId !== gridPointer.pointerId ||
+        !isCurrentGridGesture(gridGestureGeneration)) return;
+    gridPointer.clientX = e.clientX;
 
     if (isGridSwiping && dirStack.length > 1) {
         const dx = e.clientX - gridSwipeStartX;
         const dy = Math.abs(e.clientY - gridSwipeStartY);
 
-        if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 5) {
+        if (Math.abs(dx) > dy && Math.abs(dx) > 5) {
             if (e.cancelable) e.preventDefault();
             if (dx > 0 && isGridPulling) {
                 isGridPulling = false;
+                gridPtrDistance = 0;
                 dom.gridArea.classList.remove('pulling');
                 dom.ptrIndicator.style.opacity = 0;
+                dom.ptrIndicator.style.display = 'none';
                 dom.ptrIndicator.style.transform = 'translateX(-50%) rotate(0deg)';
                 dom.gridArea.style.transform = '';
             }
         }
 
         if (dx > 10 && !isGridPulling) {
-            if (!gridTicking) {
-                requestAnimationFrame(updateGridUI);
-                gridTicking = true;
-            }
+            scheduleGridUI();
             return;
         }
     }
@@ -5236,122 +5530,145 @@ dom.gridArea.addEventListener('pointermove', (e) => {
             dom.ptrIndicator.style.display = 'block';
         }
         gridPtrDistance = dy * 0.4;
-        if (!gridTicking) {
-            requestAnimationFrame(updateGridUI);
-            gridTicking = true;
-        }
+        scheduleGridUI();
         if (e.cancelable) e.preventDefault();
-    } else if (dy < 0) {
+    } else if (dy <= 0) {
+        gridPtrDistance = 0;
         isGridPulling = false;
         dom.gridArea.classList.remove('pulling');
+        dom.ptrIndicator.style.opacity = 0;
+        dom.ptrIndicator.style.display = 'none';
         dom.gridArea.style.transform = '';
     }
 }, { passive: false });
 
 dom.gridArea.addEventListener('touchmove', (e) => {
-    if (viewMode === 'GRID' && isGridSwiping && dirStack.length > 1) {
-        const touch = e.touches[0];
+    const touch = e.touches[0];
+    if (viewMode === 'GRID' && touch && gridPointer && isGridSwiping && dirStack.length > 1) {
         const dx = touch.clientX - gridSwipeStartX;
         const dy = Math.abs(touch.clientY - gridSwipeStartY);
-        if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 5) {
-            if (e.cancelable) e.preventDefault();
-        }
+        if (Math.abs(dx) > dy && Math.abs(dx) > 5 && e.cancelable) e.preventDefault();
     }
 }, { passive: false });
 
-const endGridPull = async (e) => {
-    if (isGridSwiping && e && e.clientX !== undefined) {
-        isGridSwiping = false;
-        try { e.target.releasePointerCapture(e.pointerId); } catch (err) { }
+async function runGridGestureLoad(generation, entry, scrollTop, fromSwipe) {
+    try {
+        const loading = loadGridDirectory(entry, scrollTop, true);
+        gridGestureDirectoryGeneration = directoryScanGeneration;
+        await loading;
+        if (!isCurrentGridGesture(generation)) {
+            if (generation === gridGestureGeneration) cancelGridGesture();
+            return;
+        }
+        if (fromSwipe) {
+            dom.gridArea.style.transition = 'none';
+            dom.gridArea.style.transform = 'translateX(-15vw)';
+            gridGestureFrame = requestAnimationFrame(() => {
+                if (!isCurrentGridGesture(generation)) return;
+                gridGestureFrame = null;
+                void dom.gridArea.offsetWidth;
+                dom.gridArea.style.transition = 'transform 0.3s cubic-bezier(0.25, 1, 0.5, 1)';
+                dom.gridArea.style.transform = 'translateX(0px)';
+                scheduleGridGestureTimeout(generation, cancelGridGesture, 300);
+            });
+        } else {
+            dom.ptrIndicator.style.opacity = 0;
+            dom.gridArea.style.transform = 'translateY(0px)';
+            scheduleGridGestureTimeout(generation, cancelGridGesture, 300);
+        }
+    } catch (error) {
+        if (generation === gridGestureGeneration) {
+            cancelGridGesture();
+            console.warn('[Grid gesture]', error?.message || error);
+        }
+    }
+}
 
+const endGridPull = async (e) => {
+    if (!gridPointer || e.pointerId !== gridPointer.pointerId) return;
+    const generation = gridGestureGeneration;
+    if (e.type !== 'pointerup' || !isCurrentGridGesture(generation)) {
+        cancelGridGesture();
+        return;
+    }
+
+    const wasSwiping = isGridSwiping;
+    const wasPulling = isGridPulling || dom.gridArea.classList.contains('pulling');
+    const distance = gridPtrDistance;
+    releaseGridPointer();
+    isGridSwiping = false;
+    isGridPulling = false;
+    gridPtrDistance = 0;
+    dom.gridArea.classList.remove('pulling');
+    if (gridGestureFrame !== null) cancelAnimationFrame(gridGestureFrame);
+    gridGestureFrame = null;
+
+    if (wasSwiping) {
         const dx = e.clientX - gridSwipeStartX;
+        const dy = Math.abs(e.clientY - gridSwipeStartY);
         const dt = Date.now() - gridSwipeStartTime;
         const velocity = dt > 0 ? dx / dt : 0;
-
-        dom.gridArea.style.transition = 'transform 0.4s cubic-bezier(0.25, 1, 0.5, 1)';
-
-        if (dx > 70 || (dx > 30 && velocity > 0.6)) {
-            isGridPulling = false;
-            dom.gridArea.classList.remove('pulling');
-            dom.gridArea.style.transform = `translateX(100vw)`;
-            setTimeout(async () => {
-                if (dirStack.length > 1) {
-                    dirStack.pop();
-                    const parent = dirStack[dirStack.length - 1];
-                    folderFilterText = parent.folderFilterText || '';
-                    fileFilterText = parent.fileFilterText || '';
-                    await loadGridDirectory(parent, parent.scrollTop || 0);
-
-                    dom.gridArea.style.transition = 'none';
-                    dom.gridArea.style.transform = 'translateX(-15vw)';
-
-                    requestAnimationFrame(() => {
-                        void dom.gridArea.offsetWidth;
-                        dom.gridArea.style.transition = 'transform 0.3s cubic-bezier(0.25, 1, 0.5, 1)';
-                        dom.gridArea.style.transform = 'translateX(0px)';
-                        setTimeout(() => {
-                            dom.gridArea.style.transform = '';
-                            dom.gridArea.style.transition = '';
-                        }, 300);
-                    });
-                } else {
-                    dom.gridArea.style.transform = '';
-                    dom.gridArea.style.transition = '';
+        if (dirStack.length > 1 && dx > dy && (dx > 70 || (dx > 30 && velocity > 0.6))) {
+            const source = dirStack[dirStack.length - 1];
+            dom.ptrIndicator.style.opacity = 0;
+            dom.gridArea.style.transition = 'transform 0.4s cubic-bezier(0.25, 1, 0.5, 1)';
+            dom.gridArea.style.transform = 'translateX(100vw)';
+            scheduleGridGestureTimeout(generation, () => {
+                if (dirStack.length <= 1 || dirStack[dirStack.length - 1] !== source) {
+                    cancelGridGesture();
+                    return;
                 }
+                dirStack.pop();
+                const parent = dirStack[dirStack.length - 1];
+                folderFilterText = parent.folderFilterText || '';
+                fileFilterText = parent.fileFilterText || '';
+                void runGridGestureLoad(generation, parent, parent.scrollTop || 0, true);
             }, 300);
             return;
-        } else {
-            dom.gridArea.style.transform = 'translateX(0px)';
-            setTimeout(() => {
-                dom.gridArea.style.transform = '';
-                dom.gridArea.style.transition = '';
-            }, 300);
         }
-    } else {
-        isGridSwiping = false;
     }
 
-    if (!isGridPulling && !dom.gridArea.classList.contains('pulling')) return;
-    isGridPulling = false;
-    dom.gridArea.classList.remove('pulling');
-
-    if (gridPtrDistance >= GRID_PTR_THRESHOLD) {
+    if (wasPulling && distance >= GRID_PTR_THRESHOLD && dirStack.length > 0) {
+        const current = dirStack[dirStack.length - 1];
+        const scrollTop = dom.gridArea.scrollTop;
         dom.ptrIndicator.style.transition = 'transform 0.5s linear';
-        dom.ptrIndicator.style.transform = `translateX(-50%) rotate(360deg)`;
-        dom.gridArea.style.transform = `translateY(${GRID_PTR_THRESHOLD / 2}px)`;
-
-        if (dirStack.length > 0) {
-            const current = dirStack[dirStack.length - 1];
-            const scrollTop = dom.gridArea.scrollTop;
-            if (current.isJellyfin || (await verifyPermission(current.handle) &&
-                dirStack[dirStack.length - 1] === current)) {
-                await loadGridDirectory(current, scrollTop);
+        dom.ptrIndicator.style.transform = 'translateX(-50%) rotate(360deg)';
+        dom.gridArea.style.transition = '';
+        dom.gridArea.style.transform = 'translateY(40px)';
+        try {
+            const permitted = current.isJellyfin || await verifyPermission(current.handle);
+            if (!isCurrentGridGesture(generation) || dirStack[dirStack.length - 1] !== current) {
+                if (generation === gridGestureGeneration) cancelGridGesture();
+                return;
             }
-        } else {
-            await new Promise(r => setTimeout(r, 400));
+            if (permitted) {
+                await runGridGestureLoad(generation, current, scrollTop, false);
+                return;
+            }
+        } catch (_) {
+            if (generation !== gridGestureGeneration) return;
         }
-
-        dom.ptrIndicator.style.opacity = 0;
-        dom.gridArea.style.transform = 'translateY(0px)';
-        setTimeout(() => {
-            dom.ptrIndicator.style.display = 'none';
-            dom.ptrIndicator.style.transition = '';
-        }, 300);
-    } else {
-        dom.ptrIndicator.style.opacity = 0;
-        dom.gridArea.style.transform = 'translateY(0px)';
-        setTimeout(() => { dom.ptrIndicator.style.display = 'none'; }, 300);
     }
-    gridPtrDistance = 0;
+
+    if (!isCurrentGridGesture(generation)) {
+        if (generation === gridGestureGeneration) cancelGridGesture();
+        return;
+    }
+    dom.gridArea.style.transition = 'transform 0.3s cubic-bezier(0.25, 1, 0.5, 1)';
+    dom.ptrIndicator.style.opacity = 0;
+    dom.gridArea.style.transform = 'translateX(0px) translateY(0px)';
+    scheduleGridGestureTimeout(generation, cancelGridGesture, 300);
 };
 
 dom.gridArea.addEventListener('pointerup', endGridPull);
 dom.gridArea.addEventListener('pointercancel', endGridPull);
 dom.gridArea.addEventListener('pointerleave', endGridPull);
+dom.gridArea.addEventListener('lostpointercapture', endGridPull);
 
 function switchToViewer() {
+    cancelGridGesture();
     if (viewMode !== 'VIEWER') history.pushState({ view: 'VIEWER' }, '');
-    pointers = []; isPanning = false; isDragging = false; isGridSwiping = false; isGridPulling = false; initialDistance = 0;
+    pointers = []; isPanning = false; isDragging = false; initialDistance = 0;
     viewMode = 'VIEWER';
     dom.body.dataset.viewMode = 'VIEWER';
     dom.gridArea.style.display = 'none';
@@ -6388,8 +6705,8 @@ function updateVideoPlayback() {
 }
 
 function renderViewer() {
-
     if (files.length === 0 || viewMode !== 'VIEWER') return;
+    cancelViewerInteraction();
     cancelUpscalePreloading();
 
     updateIndices();
@@ -6604,92 +6921,130 @@ function clearViewerMediaSlots() {
     clearViewerSlot(dom.slots.next);
 }
 
-function commitNavigation() {
-    if (navTimeout) {
-        clearTimeout(navTimeout);
-        navTimeout = null;
-
-        let direction = null;
-        if (pendingIndex !== null) {
-            if (pendingIndex === nextIndex) direction = 'next';
-            else if (pendingIndex === prevIndex) direction = 'prev';
-            currentIndex = pendingIndex;
-            pendingIndex = null;
-        }
-
+function cancelViewerNavigation() {
+    const wasNavigating = navTimeout !== null || pendingIndex !== null || viewerNavigationFrame !== null;
+    ++viewerNavigationGeneration;
+    if (navTimeout !== null) clearTimeout(navTimeout);
+    if (viewerNavigationFrame !== null) cancelAnimationFrame(viewerNavigationFrame);
+    navTimeout = null;
+    pendingIndex = null;
+    viewerNavigationFrame = null;
+    if (wasNavigating) {
         dom.body.classList.remove('animating');
-
-        if (direction) {
-            const oldCurrImgs = Array.from(dom.viewerContent.childNodes).filter(n => !n.classList?.contains('crossfade-clone'));
-            let oldSideImgs, targetSideSlot;
-
-            if (direction === 'next') {
-                oldSideImgs = readDir === 'LTR' ? Array.from(dom.slots.next.childNodes) : Array.from(dom.slots.prev.childNodes);
-                targetSideSlot = readDir === 'LTR' ? dom.slots.prev : dom.slots.next;
-            } else {
-                oldSideImgs = readDir === 'LTR' ? Array.from(dom.slots.prev.childNodes) : Array.from(dom.slots.next.childNodes);
-                targetSideSlot = readDir === 'LTR' ? dom.slots.next : dom.slots.prev;
-            }
-
-            oldSideImgs = oldSideImgs.filter(n => !n.classList?.contains('crossfade-clone'));
-
-            if (oldCurrImgs.length > 0) {
-                const discarded = Array.from(targetSideSlot.childNodes);
-                targetSideSlot.replaceChildren(...oldCurrImgs);
-                discarded.forEach(disposeDetachedSlotNode);
-            }
-            if (oldSideImgs.length > 0) {
-                const discarded = Array.from(dom.viewerContent.childNodes);
-                dom.viewerContent.replaceChildren(...oldSideImgs);
-                discarded.forEach(disposeDetachedSlotNode);
-            }
-        }
-
-        dom.viewerSlider.style.transform = `translateX(0px)`;
-        void dom.viewerSlider.offsetWidth;
-        renderViewer();
-        cleanCaches();
-        updateVideoPlayback();
+        dom.viewerSlider.style.transform = 'translateX(0px)';
     }
 }
 
+function cancelViewerTap() {
+    ++viewerTapGeneration;
+    if (singleTapTimeout !== null) clearTimeout(singleTapTimeout);
+    singleTapTimeout = null;
+    lastSingleTapTime = 0;
+}
+
+function cancelViewerInteraction() {
+    cancelViewerNavigation();
+    cancelViewerTap();
+    if (bounceBackTimer !== null) clearTimeout(bounceBackTimer);
+    bounceBackTimer = null;
+}
+
+function scheduleViewerTap(action) {
+    if (singleTapTimeout !== null) clearTimeout(singleTapTimeout);
+    const generation = ++viewerTapGeneration;
+    const renderToken = currentRenderToken;
+    singleTapTimeout = setTimeout(() => {
+        if (generation !== viewerTapGeneration) return;
+        singleTapTimeout = null;
+        lastSingleTapTime = 0;
+        if (viewMode === 'VIEWER' && renderToken === currentRenderToken) action();
+    }, 250);
+}
+
+function commitNavigation() {
+    if (navTimeout === null && pendingIndex === null && viewerNavigationFrame === null) return;
+    const targetIdx = pendingIndex;
+    cancelViewerNavigation();
+
+    if (viewMode !== 'VIEWER' || !Number.isInteger(targetIdx) || targetIdx < 0 || targetIdx >= files.length) return;
+
+    let direction = null;
+    if (targetIdx === nextIndex) direction = 'next';
+    else if (targetIdx === prevIndex) direction = 'prev';
+    currentIndex = targetIdx;
+
+    if (direction) {
+        const oldCurrImgs = Array.from(dom.viewerContent.childNodes).filter(n => !n.classList?.contains('crossfade-clone'));
+        let oldSideImgs, targetSideSlot;
+
+        if (direction === 'next') {
+            oldSideImgs = readDir === 'LTR' ? Array.from(dom.slots.next.childNodes) : Array.from(dom.slots.prev.childNodes);
+            targetSideSlot = readDir === 'LTR' ? dom.slots.prev : dom.slots.next;
+        } else {
+            oldSideImgs = readDir === 'LTR' ? Array.from(dom.slots.prev.childNodes) : Array.from(dom.slots.next.childNodes);
+            targetSideSlot = readDir === 'LTR' ? dom.slots.next : dom.slots.prev;
+        }
+
+        oldSideImgs = oldSideImgs.filter(n => !n.classList?.contains('crossfade-clone'));
+
+        if (oldCurrImgs.length > 0) {
+            const discarded = Array.from(targetSideSlot.childNodes);
+            targetSideSlot.replaceChildren(...oldCurrImgs);
+            discarded.forEach(disposeDetachedSlotNode);
+        }
+        if (oldSideImgs.length > 0) {
+            const discarded = Array.from(dom.viewerContent.childNodes);
+            dom.viewerContent.replaceChildren(...oldSideImgs);
+            discarded.forEach(disposeDetachedSlotNode);
+        }
+    }
+
+
+    void dom.viewerSlider.offsetWidth;
+    renderViewer();
+    cleanCaches();
+    updateVideoPlayback();
+}
+
 function navigateLogical(logicalDir) {
+    if (viewMode !== 'VIEWER' || files.length === 0) return;
     dom.body.classList.add('ui-hidden');
     closeAllPanels();
     commitNavigation();
+    cancelViewerInteraction();
 
     updateIndices();
     const targetIdx = logicalDir === 'next' ? nextIndex : prevIndex;
+    const physicalDir = readDir === 'LTR' ? logicalDir : (logicalDir === 'next' ? 'prev' : 'next');
+    const blocked = isSingleFileMode || targetIdx < 0 || targetIdx >= files.length;
+    const generation = ++viewerNavigationGeneration;
+    const isCurrent = () => viewMode === 'VIEWER' && generation === viewerNavigationGeneration;
+    const distance = blocked ? 60 : window.innerWidth;
+    const translationX = physicalDir === 'next' ? -distance : distance;
+    if (!blocked) pendingIndex = targetIdx;
 
-    if (isSingleFileMode || targetIdx < 0 || targetIdx >= files.length) {
-        const physicalDir = readDir === 'LTR' ? logicalDir : (logicalDir === 'next' ? 'prev' : 'next');
-        const bounceX = physicalDir === 'next' ? -60 : 60;
+    viewerNavigationFrame = requestAnimationFrame(() => {
+        if (!isCurrent()) return;
+        viewerNavigationFrame = null;
+        dom.body.classList.add('animating');
+        dom.viewerSlider.style.transform = `translateX(${translationX}px)`;
+    });
 
-        requestAnimationFrame(() => {
-            dom.body.classList.add('animating');
-            dom.viewerSlider.style.transform = `translateX(${bounceX}px)`;
-        });
-
+    if (blocked) {
         navTimeout = setTimeout(() => {
-            dom.viewerSlider.style.transform = `translateX(0px)`;
-            setTimeout(() => {
-                dom.body.classList.remove('animating');
-                navTimeout = null;
+            if (!isCurrent()) return;
+            if (viewerNavigationFrame !== null) cancelAnimationFrame(viewerNavigationFrame);
+            viewerNavigationFrame = null;
+            dom.viewerSlider.style.transform = 'translateX(0px)';
+            navTimeout = setTimeout(() => {
+                if (isCurrent()) cancelViewerNavigation();
             }, 200);
         }, 150);
         return;
     }
 
-    pendingIndex = targetIdx;
-    const physicalDir = readDir === 'LTR' ? logicalDir : (logicalDir === 'next' ? 'prev' : 'next');
-    const translationX = physicalDir === 'next' ? -window.innerWidth : window.innerWidth;
-
-    requestAnimationFrame(() => {
-        dom.body.classList.add('animating');
-        dom.viewerSlider.style.transform = `translateX(${translationX}px)`;
-    });
-
     navTimeout = setTimeout(() => {
+        if (!isCurrent()) return;
         commitNavigation();
         if (!dom.infoPanel.classList.contains('hidden')) updateInfoPanel();
     }, 350);
@@ -6710,13 +7065,13 @@ window.addEventListener('popstate', (e) => {
     }
 });
 
-window.addEventListener('blur', () => {
-    isPanning = false; isDragging = false; pointers = []; initialDistance = 0;
-});
+function cancelActivePointerGestures() {
+    if (gridPointer) cancelGridGesture();
+    cancelViewerPointerGesture();
+}
+window.addEventListener('blur', cancelActivePointerGestures);
 document.addEventListener('visibilitychange', () => {
-    if (document.hidden) {
-        isPanning = false; isDragging = false; pointers = []; initialDistance = 0;
-    }
+    if (document.hidden) cancelActivePointerGestures();
 });
 
 let wheelAccX = 0;
@@ -6749,7 +7104,8 @@ dom.viewerArea.addEventListener('wheel', (e) => {
 
         clearTimeout(bounceBackTimer);
         bounceBackTimer = setTimeout(() => {
-            if (currentZoom < 1.0) {
+            bounceBackTimer = null;
+            if (viewMode === 'VIEWER' && currentZoom < 1.0) {
                 resetTransform(true);
             }
         }, 150);
@@ -7154,17 +7510,48 @@ dom.viewerArea.addEventListener('pointermove', (e) => {
     }
 });
 
-function handlePointerEnd(e) {
-    if (!isPanning) return;
+function cancelViewerPointerGesture() {
+    if (!isPanning && !pointers.length) return;
+    const captured = pointers;
+    pointers = [];
+    isPanning = false;
+    isDragging = false;
+    axisLocked = null;
+    initialDistance = 0;
+    maxPointersDuringTap = 0;
+    cancelViewerTap();
+    for (const pointer of captured) {
+        try {
+            if (dom.viewerArea.hasPointerCapture(pointer.pointerId)) dom.viewerArea.releasePointerCapture(pointer.pointerId);
+        } catch (_) { }
+    }
+    if (viewMode !== 'VIEWER') return;
+    dom.viewerSlider.style.transform = 'translateX(0px)';
+    if (currentZoom < 1) {
+        resetTransform(false);
+        return;
+    }
+    const maxX = Math.max(0, (cW * currentZoom - vW) / 2);
+    const maxY = Math.max(0, (cH * currentZoom - vH) / 2);
+    panX = Math.max(-maxX, Math.min(maxX, panX));
+    panY = Math.max(-maxY, Math.min(maxY, panY));
+    applyContentTransform();
+}
 
+function handlePointerEnd(e) {
+    if (viewMode !== 'VIEWER' || !isPanning || !pointers.some(pointer => pointer.pointerId === e.pointerId)) return;
+    if (e.type !== 'pointerup') {
+        cancelViewerPointerGesture();
+        return;
+    }
+
+    const idx = pointers.findIndex(p => p.pointerId === e.pointerId);
+    pointers.splice(idx, 1);
     try {
         if (dom.viewerArea.hasPointerCapture(e.pointerId)) {
             dom.viewerArea.releasePointerCapture(e.pointerId);
         }
     } catch (err) { }
-
-    const idx = pointers.findIndex(p => p.pointerId === e.pointerId);
-    if (idx !== -1) pointers.splice(idx, 1);
 
     if (pointers.length === 0) {
         initialDistance = 0;
@@ -7246,7 +7633,7 @@ function handlePointerEnd(e) {
 
             if (tapDuration < 300 && maxPointersDuringTap === 1) {
                 if (now - lastSingleTapTime < 300) {
-                    clearTimeout(singleTapTimeout);
+                    cancelViewerTap();
                     if (currentZoom !== 1 || fitMode !== 'AUTO') {
                         dom.viewerContent.querySelectorAll('.crossfade-clone').forEach(el => el.remove());
 
@@ -7314,10 +7701,9 @@ function handlePointerEnd(e) {
                             upscaleDebounceTimer = setTimeout(applyUpscaleOverlays, 50);
                         }, 350);
                     }
-                    lastSingleTapTime = 0;
                 } else {
                     lastSingleTapTime = now;
-                    singleTapTimeout = setTimeout(() => {
+                    scheduleViewerTap(() => {
                         if (currentZoom === 1) {
                             const isVideo = files.length > 0 && isVideoFile(files[currentIndex]);
                             const edgeThreshold = vW * 0.15 * (isVideo ? 0.25 : 1);
@@ -7333,8 +7719,7 @@ function handlePointerEnd(e) {
                             dom.body.classList.toggle('ui-hidden');
                             if (wasHidden && e.pointerType === 'mouse') isUiRevealedByClick = true;
                         }
-                        lastSingleTapTime = 0;
-                    }, 250);
+                    });
                 }
             }
         }
@@ -7356,6 +7741,7 @@ function handlePointerEnd(e) {
 
 dom.viewerArea.addEventListener('pointerup', handlePointerEnd);
 dom.viewerArea.addEventListener('pointercancel', handlePointerEnd);
+dom.viewerArea.addEventListener('lostpointercapture', handlePointerEnd);
 
 window.addEventListener('keydown', async (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
@@ -7490,6 +7876,7 @@ window.addEventListener('pointercancel', () => {
 window.addEventListener('touchmove', (e) => {
     if (!isEdgeSwiping) return;
     const touch = e.touches[0];
+    if (!touch) return;
     const dx = edgeSwipeStartX - touch.clientX;
     const dy = Math.abs(touch.clientY - edgeSwipeStartY);
     if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 5) {
@@ -7553,7 +7940,7 @@ const endBmSwipe = (e) => {
     lastPanelSwipeTime = Date.now();
     try { if (e && e.target) e.target.releasePointerCapture(e.pointerId); } catch (err) { }
 
-    if (e && e.clientX !== undefined) {
+    if (e?.type === 'pointerup' && e.clientX !== undefined) {
         const dx = e.clientX - bmSwipeStartX;
         dom.bookmarksPanel.style.transition = 'transform 0.3s ease-out';
         if (dx > 60) {
@@ -7581,6 +7968,7 @@ window.addEventListener('pointercancel', endBmSwipe);
 window.addEventListener('touchmove', (e) => {
     if (!isBmSwiping) return;
     const touch = e.touches[0];
+    if (!touch) return;
     const dx = touch.clientX - bmSwipeStartX;
     const dy = Math.abs(touch.clientY - bmSwipeStartY);
     if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 5) {

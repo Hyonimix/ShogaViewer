@@ -16,7 +16,7 @@ The Extension requests the following permissions to function correctly:
 * **File System Access**: The Extension accesses your local files and directories solely when you explicitly select them. The Extension only reads the files to display or process them locally and does not upload them to the internet.
 
 ## 4. Jellyfin Integration
-When connecting to a personal Jellyfin server, your server URL, username, and password are used exclusively to authenticate and communicate directly with your specified server. The Extension itself does not store or cache your credentials or authentication tokens; you may choose to save your login details using your browser's native password manager. This data is never transmitted to the developer or any tracking services.
+When connecting to a personal Jellyfin server, your server URL, username, and password are used exclusively to authenticate and communicate directly with your specified server. Your last successful server address and username may be remembered in local browser storage to prefill the login form. The application does not persist passwords or authentication tokens in its own storage; you may choose to save your password using your browser's native password manager, subject to the browser's settings and permissions. If you enable auto login, the application uses a matching browser-saved credential when opening Jellyfin. Logging out disables auto login and attempts to end the server session; it does not delete your password from the browser's password manager. This data is never transmitted to the developer or any tracking services.
 
 ## 5. Third-Party Services
 The Extension does not integrate with any third-party analytics, advertising, or tracking services.

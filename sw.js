@@ -1,4 +1,4 @@
-const CACHE_NAME = 'shoga-viewer-v8';
+const CACHE_NAME = 'shoga-viewer-v12';
 const SHELL_ASSETS = ['./', './index.html', './manifest.json', './app.js'];
 
 self.addEventListener('install', event => {
