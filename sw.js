@@ -1,6 +1,6 @@
-const CACHE_NAME = 'shoga-viewer-v17';
+const CACHE_NAME = 'shoga-viewer-v18';
 const SHELL_ASSETS = [
-    './', './index.html', './manifest.json', './app.js?v=17', './hls.min.js',
+    './', './index.html', './manifest.json', './app.js?v=18', './hls.min.js',
     './src/bootstrap/runtime-bridge.legacy.js', './src/bootstrap/app-adapters.legacy.js',
     './src/bootstrap/app-runtime-tools.legacy.js', './src/bootstrap/app-context.legacy.js',
     './src/bootstrap/app-file-logic.legacy.js', './src/bootstrap/app-task-queue.legacy.js',

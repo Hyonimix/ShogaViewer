@@ -2857,6 +2857,7 @@ let jellyfinCredentialGeneration = 0;
 let activeJellyfinCredentialLookup = null;
 let jellyfinAutoLoginEnabled = false;
 let jellyfinAutoSubmitting = false;
+let jellyfinAutoLoginRequested = false;
 let jellyfinLogoutPending = false;
 
 try { jellyfinAutoLoginEnabled = localStorage.getItem(JELLYFIN_AUTO_LOGIN_KEY) === 'true'; } catch (_) { }
@@ -2865,11 +2866,15 @@ function cancelJellyfinCredentialLookup() {
     ++jellyfinCredentialGeneration;
     activeJellyfinCredentialLookup?.abort();
     activeJellyfinCredentialLookup = null;
+    if (dom.btnJfConnect?.textContent === 'CHECKING...') dom.btnJfConnect.textContent = 'CONNECT';
 }
 
 function setJellyfinAutoLogin(enabled) {
     jellyfinAutoLoginEnabled = !!enabled;
-    if (!jellyfinAutoLoginEnabled) cancelJellyfinCredentialLookup();
+    if (!jellyfinAutoLoginEnabled) {
+        jellyfinAutoLoginRequested = false;
+        cancelJellyfinCredentialLookup();
+    }
     try { localStorage.setItem(JELLYFIN_AUTO_LOGIN_KEY, String(jellyfinAutoLoginEnabled)); } catch (_) { }
     dom.jfAutoLogin?.setAttribute('aria-checked', String(jellyfinAutoLoginEnabled));
 }
@@ -2958,35 +2963,68 @@ function getJellyfinBrowserCredential(mediation, timeoutMs) {
     });
 }
 
+function isScopedJellyfinForm(hint = readJellyfinLoginHint()) {
+    return !!hint && normalizeJellyfinLoginUrl(dom.jfUrl.value) === hint.serverUrl &&
+        dom.jfUser.value === jellyfinCredentialId(hint.serverUrl, hint.username);
+}
+
+function hasNativeJellyfinAutofill() {
+    try { return !!dom.jfPass.matches?.(':-webkit-autofill'); } catch (_) { return false; }
+}
+
 async function restoreJellyfinLogin(verifyFilled = false, allowMediation = false) {
     cancelJellyfinCredentialLookup();
     const generation = jellyfinCredentialGeneration;
     const hint = readJellyfinLoginHint();
     if (!hint || normalizeJellyfinLoginUrl(dom.jfUrl.value) !== hint.serverUrl) return false;
     const scopedId = jellyfinCredentialId(hint.serverUrl, hint.username);
-    if (dom.jfUser.value === scopedId) {
+    if (isScopedJellyfinForm(hint) && dom.jfPass.value) {
         dom.jfUser.value = hint.username;
-        if (dom.jfPass.value) return true;
+        return true;
     }
-    if (dom.jfUser.value && dom.jfUser.value.trim() !== hint.username) return false;
+    if (dom.jfUser.value && dom.jfUser.value !== scopedId && dom.jfUser.value.trim() !== hint.username) return false;
     if (!dom.jfUser.value) dom.jfUser.value = hint.username;
     const previousPassword = dom.jfPass.value;
     if ((previousPassword && !verifyFilled) || !navigator.credentials?.get) return false;
     const url = dom.jfUrl.value;
-    const username = dom.jfUser.value;
     const isCurrent = () => generation === jellyfinCredentialGeneration &&
         dom.jellyfinModal.classList.contains('active') && dom.jfUrl.value === url &&
-        dom.jfUser.value === username && dom.jfPass.value === previousPassword;
-    let credential = await getJellyfinBrowserCredential('silent', 3500);
+        (dom.jfUser.value === scopedId || dom.jfUser.value.trim() === hint.username);
+    const acceptNative = () => {
+        if (!isCurrent() || !isScopedJellyfinForm(hint) || !dom.jfPass.value ||
+            !hasNativeJellyfinAutofill()) return false;
+        dom.jfUser.value = hint.username;
+        return true;
+    };
+    const canMediate = allowMediation && jellyfinAutoLoginEnabled && !jellyfinLogoutPending;
+    const immediateMediation = canMediate && navigator.userActivation?.isActive;
+    let credential = await getJellyfinBrowserCredential(immediateMediation ? 'optional' : 'silent',
+        immediateMediation ? 20000 : 3500);
     if (!isCurrent()) return false;
-    if (!isMatchingJellyfinCredential(credential, hint) && allowMediation &&
-        jellyfinAutoLoginEnabled && !jellyfinLogoutPending) {
+    if (acceptNative()) return true;
+    if (!isMatchingJellyfinCredential(credential, hint) && canMediate && !immediateMediation &&
+        jellyfinAutoLoginEnabled && !jellyfinLogoutPending && dom.jfPass.value === previousPassword) {
         credential = await getJellyfinBrowserCredential('optional', 20000);
     }
+    if (acceptNative()) return true;
     if (!isCurrent() || !isMatchingJellyfinCredential(credential, hint) ||
+        (dom.jfPass.value !== previousPassword && dom.jfPass.value !== credential.password) ||
         (previousPassword && previousPassword !== credential.password)) return false;
+    dom.jfUser.value = hint.username;
     dom.jfPass.value = credential.password;
     return true;
+}
+
+function submitJellyfinLogin(automatic) {
+    if (dom.btnJfConnect.disabled || activeJellyfinLoginController || jellyfinLogoutPending) return;
+    const form = dom.btnJfConnect.form;
+    jellyfinAutoSubmitting = automatic;
+    try {
+        if (typeof form?.requestSubmit === 'function') form.requestSubmit(dom.btnJfConnect);
+        else dom.btnJfConnect.click();
+    } finally {
+        jellyfinAutoSubmitting = false;
+    }
 }
 
 async function showJellyfinLogin(allowAutoLogin = false) {
@@ -2995,39 +3033,36 @@ async function showJellyfinLogin(allowAutoLogin = false) {
     const hint = readJellyfinLoginHint();
     if (hint && !dom.jfUrl.value) dom.jfUrl.value = hint.serverUrl;
     const shouldAutoLogin = allowAutoLogin && jellyfinAutoLoginEnabled && !jellyfinLogoutPending;
-    if (shouldAutoLogin && dom.jfError) {
-        dom.jfError.textContent = 'Checking saved Jellyfin sign-in…';
-        dom.jfError.style.display = 'block';
-    }
+    jellyfinAutoLoginRequested = shouldAutoLogin;
     const restoration = restoreJellyfinLogin(shouldAutoLogin, shouldAutoLogin);
     const generation = jellyfinCredentialGeneration;
     lastJellyfinFormUrl = normalizeJellyfinLoginUrl(dom.jfUrl.value);
-    lastJellyfinFormUser = dom.jfUser.value.trim();
-    const restored = await restoration;
-    if (!shouldAutoLogin || !jellyfinAutoLoginEnabled || jellyfinLogoutPending ||
-        generation !== jellyfinCredentialGeneration || activeJellyfinLoginController ||
-        !dom.jellyfinModal.classList.contains('active') || dom.btnJfConnect.disabled) return;
-    if (!restored) {
-        if (dom.jfError) {
-            dom.jfError.textContent = 'Auto login is on. No matching saved sign-in is available. Connect once and allow your browser to save it.';
-            dom.jfError.style.display = 'block';
-        }
-        return;
+    lastJellyfinFormUser = isScopedJellyfinForm(hint) ? hint.username : dom.jfUser.value.trim();
+    if (shouldAutoLogin && hint && !dom.btnJfConnect.disabled && activeJellyfinCredentialLookup) {
+        dom.btnJfConnect.textContent = 'CHECKING...';
     }
-    if (dom.jfError) dom.jfError.style.display = 'none';
-    const form = dom.btnJfConnect.form;
-    if (!form?.requestSubmit) return;
-    jellyfinAutoSubmitting = true;
-    try { form.requestSubmit(dom.btnJfConnect); } catch (_) { }
-    finally { jellyfinAutoSubmitting = false; }
+    const restored = await restoration;
+    if (generation !== jellyfinCredentialGeneration) return;
+    if (dom.btnJfConnect?.textContent === 'CHECKING...') dom.btnJfConnect.textContent = 'CONNECT';
+    if (!shouldAutoLogin || !jellyfinAutoLoginEnabled || jellyfinLogoutPending ||
+        !jellyfinAutoLoginRequested || activeJellyfinLoginController ||
+        !dom.jellyfinModal.classList.contains('active') || dom.btnJfConnect.disabled) return;
+    if (!restored) return;
+    jellyfinAutoLoginRequested = false;
+    lastJellyfinFormUser = dom.jfUser.value.trim();
+    submitJellyfinLogin(true);
 }
 
 initializeJellyfinLoginFields();
 dom.jfAutoLogin?.setAttribute('aria-checked', String(jellyfinAutoLoginEnabled));
 dom.jfAutoLogin?.addEventListener('click', () => {
     setJellyfinAutoLogin(!jellyfinAutoLoginEnabled);
-    if (jellyfinAutoLoginEnabled && !dom.jfPass.value && !activeJellyfinLoginController && !dom.btnJfConnect.disabled) {
-        void showJellyfinLogin(true);
+    if (jellyfinAutoLoginEnabled && !activeJellyfinLoginController && !dom.btnJfConnect.disabled) {
+        if (normalizeJellyfinLoginUrl(dom.jfUrl.value) && dom.jfUser.value.trim() && dom.jfPass.value) {
+            submitJellyfinLogin(false);
+        } else {
+            void showJellyfinLogin(true);
+        }
     } else if (!jellyfinAutoLoginEnabled && !activeJellyfinLoginController) {
         dom.jfError.style.display = 'none';
     }
@@ -3035,15 +3070,21 @@ dom.jfAutoLogin?.addEventListener('click', () => {
 let lastJellyfinFormUrl = normalizeJellyfinLoginUrl(dom.jfUrl.value);
 let lastJellyfinFormUser = dom.jfUser.value.trim();
 function handleJellyfinLoginFieldChange() {
-    cancelJellyfinCredentialLookup();
-    if (dom.jfError && !activeJellyfinLoginController) dom.jfError.style.display = 'none';
     const url = normalizeJellyfinLoginUrl(dom.jfUrl.value);
     const hint = readJellyfinLoginHint();
     if (hint && url === hint.serverUrl && dom.jfUser.value === jellyfinCredentialId(hint.serverUrl, hint.username)) {
-        dom.jfUser.value = hint.username;
+        lastJellyfinFormUrl = url;
+        lastJellyfinFormUser = hint.username;
+        if (jellyfinAutoLoginRequested && dom.jfPass.value && hasNativeJellyfinAutofill() &&
+            !activeJellyfinLoginController && !dom.btnJfConnect.disabled &&
+            dom.jellyfinModal.classList.contains('active')) void showJellyfinLogin(true);
+        return;
     }
+    cancelJellyfinCredentialLookup();
+    if (dom.jfError && !activeJellyfinLoginController) dom.jfError.style.display = 'none';
     const username = dom.jfUser.value.trim();
     if (url !== lastJellyfinFormUrl || username !== lastJellyfinFormUser) {
+        jellyfinAutoLoginRequested = false;
         dom.jfPass.value = '';
     }
     lastJellyfinFormUrl = url;
@@ -3052,6 +3093,12 @@ function handleJellyfinLoginFieldChange() {
 dom.jfUrl.addEventListener('input', handleJellyfinLoginFieldChange);
 dom.jfUser.addEventListener('input', handleJellyfinLoginFieldChange);
 dom.jfPass.addEventListener('input', () => {
+    if (isScopedJellyfinForm() && jellyfinAutoLoginRequested && dom.jfPass.value && hasNativeJellyfinAutofill() &&
+        !activeJellyfinLoginController && !dom.btnJfConnect.disabled &&
+        dom.jellyfinModal.classList.contains('active')) {
+        void showJellyfinLogin(true);
+        return;
+    }
     cancelJellyfinCredentialLookup();
     if (!activeJellyfinLoginController) dom.jfError.style.display = 'none';
 });
@@ -3067,6 +3114,7 @@ dom.btnOpenJellyfin.addEventListener('click', () => {
 
 let activeJellyfinLoginController = null;
 dom.btnJfCancel.addEventListener('click', () => {
+    jellyfinAutoLoginRequested = false;
     cancelJellyfinCredentialLookup();
     dom.jfPass.value = '';
     activeJellyfinLoginController?.abort();
@@ -3350,6 +3398,7 @@ document.getElementById('jf-login-form').addEventListener('submit', async (e) =>
     e.preventDefault();
     if (jellyfinLogoutPending || !dom.jellyfinModal.classList.contains('active')) return;
     const automatic = jellyfinAutoSubmitting;
+    jellyfinAutoLoginRequested = false;
     cancelJellyfinCredentialLookup();
     const rawUrl = dom.jfUrl.value.trim().replace(/\/+$/, '');
     const hint = readJellyfinLoginHint();
@@ -3434,8 +3483,7 @@ document.getElementById('jf-login-form').addEventListener('submit', async (e) =>
                 return;
             } catch (error) {
                 if (!error.retryable || attempt === 1) throw error;
-                dom.jfError.textContent = 'Server temporarily unavailable. Retrying once...';
-                dom.jfError.style.display = 'block';
+                dom.btnJfConnect.textContent = 'RETRYING...';
                 await new Promise(resolve => setTimeout(resolve, 800));
             }
         }
@@ -3450,6 +3498,11 @@ document.getElementById('jf-login-form').addEventListener('submit', async (e) =>
                 : 'Jellyfin cannot be reached. Check HTTPS, connectivity and Jellyfin CORS settings.';
         }
         console.error('[Jellyfin]', phase, error?.name || 'Error', message);
+        if (automatic) {
+            dom.jfPass.value = '';
+            message = error?.status === 401 ? 'Incorrect username or password.' :
+                error?.status === 403 ? 'Access denied.' : 'Unable to connect.';
+        }
         dom.jfError.textContent = message;
         dom.jfError.style.display = 'block';
     } finally {
