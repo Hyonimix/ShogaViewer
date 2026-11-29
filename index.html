@@ -24,6 +24,9 @@
     --shadow-dark: rgba(0, 0, 0, 0.6);
     --border-radius: 12px;
     --transition-speed: 0.3s;
+    --navigation-fade: 0.55s;
+    --navigation-motion: 0.65s;
+    --navigation-easing: cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 * {
@@ -45,6 +48,19 @@ body, html {
     -webkit-user-select: none;
 }
 
+#btn-mobile-back, #btn-scroll-top {
+    width: 44px;
+    height: 44px;
+    border-radius: var(--border-radius);
+}
+
+#btn-mobile-back::before, #btn-scroll-top::before {
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: var(--border-radius);
+    background-color: var(--panel-bg);
+    box-shadow: 0 4px 16px var(--shadow-dark), inset 0 1px 1px var(--shadow-light);
+}
+
 #btn-mobile-back {
     position: fixed;
     top: 25px;
@@ -56,28 +72,25 @@ body, html {
     padding: 10px;
     display: none;
     opacity: 1;
-    transition: opacity 0.3s, color 0.24s ease;
+    transition: opacity 0.3s, color var(--navigation-fade) var(--navigation-easing);
     cursor: pointer;
 }
-#btn-mobile-back svg {
+#btn-mobile-back svg, #btn-scroll-top svg {
     position: relative;
     display: block;
 }
-#btn-mobile-back::before {
+#btn-mobile-back::before, #btn-scroll-top::before {
     content: "";
     position: absolute;
     inset: 0;
-    border: 1px solid rgba(255,255,255,0.48);
-    border-radius: 50%;
-    background: rgba(18,18,18,0.82);
-    box-shadow: 0 3px 14px rgba(0,0,0,0.4);
     opacity: 0;
-    transform: scale(0.84);
-    transition: opacity 0.24s ease, transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+    transform: scale(0.88);
+    transition: opacity var(--navigation-fade) var(--navigation-easing),
+        transform var(--navigation-motion) var(--navigation-easing);
     pointer-events: none;
 }
-#btn-mobile-back.needs-contrast { color: #fff; }
-#btn-mobile-back.needs-contrast::before {
+#btn-mobile-back.needs-contrast, #btn-scroll-top.needs-contrast { color: #fff; }
+#btn-mobile-back.needs-contrast::before, #btn-scroll-top.needs-contrast::before {
     opacity: 1;
     transform: scale(1);
 }
@@ -554,20 +567,18 @@ button:focus-visible, input:focus-visible {
     right: calc(20px + env(safe-area-inset-right, 0px));
     bottom: calc(20px + env(safe-area-inset-bottom, 0px));
     z-index: 80;
-    width: 44px;
-    height: 44px;
     padding: 0;
-    border: 1px solid rgba(255,255,255,0.25);
-    border-radius: 50%;
-    background: rgba(24,24,24,0.92);
-    color: var(--text-primary);
-    box-shadow: 0 4px 16px rgba(0,0,0,0.4);
+    background: transparent;
+    border: none;
+    color: rgba(255, 255, 255, 0.6);
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
     transform: translateY(12px) scale(0.92);
-    transition: opacity 0.24s ease, transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
-        visibility 0s linear 0.32s, background-color 0.2s;
+    transition: opacity var(--navigation-fade) var(--navigation-easing),
+        transform var(--navigation-motion) var(--navigation-easing),
+        visibility 0s linear var(--navigation-motion),
+        color var(--navigation-fade) var(--navigation-easing);
 }
 body[data-view-mode="GRID"] #btn-scroll-top.is-visible {
     opacity: 1;
@@ -576,12 +587,12 @@ body[data-view-mode="GRID"] #btn-scroll-top.is-visible {
     transform: translateY(0) scale(1);
     transition-delay: 0s;
 }
-#btn-scroll-top:active { background-color: var(--accent); }
+#btn-scroll-top:active { color: #fff; }
 @media (max-aspect-ratio: 9/16) {
     #btn-scroll-top { bottom: calc(84px + env(safe-area-inset-bottom, 0px)); }
 }
 @media (prefers-reduced-motion: reduce) {
-    #btn-mobile-back, #btn-mobile-back::before, #btn-scroll-top { transition: none; }
+    #btn-mobile-back, #btn-mobile-back::before, #btn-scroll-top, #btn-scroll-top::before { transition: none; }
 }
 
 #grid-area::-webkit-scrollbar {
@@ -973,7 +984,7 @@ body.animating #viewer-content { transition: transform 0.25s ease-out; }
             #grid-area {
                 padding: 30px 20px 120px 20px !important;
             }
-            #btn-mobile-back {
+            #btn-mobile-back svg {
                 filter: drop-shadow(0 1px 2px rgba(0,0,0,1));
             }
             #grid-area > div:first-child > span {
@@ -1085,7 +1096,7 @@ body.animating #viewer-content { transition: transform 0.25s ease-out; }
     </svg>
 </button>
 <button id="btn-scroll-top" type="button" aria-label="Scroll to top" title="Scroll to top" aria-hidden="true" tabindex="-1">
-    <svg viewBox="0 0 24 24" width="22" height="22" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <svg viewBox="0 0 24 24" width="24" height="24" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
         <path d="M12 19V5M5 12l7-7 7 7"></path>
     </svg>
 </button>

@@ -1043,8 +1043,8 @@ function mediaSourcePoint(rect, width, height, fit, position, x, y) {
 
 let backContrastContext = null;
 const unreadableBackMedia = new WeakMap();
-function sampleBackArrow(x, y) {
-    const hit = document.elementsFromPoint(x, y).find(node => !dom.btnMobileBack.contains(node));
+function sampleNavigationArrow(button, x, y) {
+    const hit = document.elementsFromPoint(x, y).find(node => !button.contains(node));
     const tile = viewMode === 'GRID' ? hit?.closest('.grid-item') : null;
     const media = tile ? tile.querySelector('canvas.loaded') :
         viewMode === 'VIEWER' && hit?.matches('img, video') && dom.viewerArea.contains(hit) ? hit : null;
@@ -1087,28 +1087,41 @@ function backButtonIsVisible() {
         !(viewMode === 'VIEWER' && dom.body.classList.contains('ui-hidden'));
 }
 
-let backContrastTimer = null;
-function scheduleBackContrastUpdate() {
-    if (!backButtonIsVisible()) {
-        dom.btnMobileBack?.classList.remove('needs-contrast');
-        if (backContrastTimer !== null) clearTimeout(backContrastTimer);
-        backContrastTimer = null;
+function scrollTopButtonIsVisible() {
+    return dom.btnScrollTop && !document.hidden && viewMode === 'GRID' &&
+        dom.btnScrollTop.classList.contains('is-visible');
+}
+
+const backArrowPoints = [[0.25, 0.5], [0.5, 0.5], [0.75, 0.5], [0.4, 0.35], [0.4, 0.65]];
+const scrollTopArrowPoints = [[0.5, 0.25], [0.5, 0.5], [0.5, 0.75], [0.35, 0.4], [0.65, 0.4]];
+
+function updateNavigationContrast(button, points) {
+    const rect = button.querySelector('svg')?.getBoundingClientRect();
+    if (!rect?.width || !rect.height) return;
+    const ratios = points.map(([x, y]) =>
+        sampleNavigationArrow(button, rect.left + rect.width * x, rect.top + rect.height * y));
+    const enhanced = button.classList.contains('needs-contrast');
+    button.classList.toggle('needs-contrast', needsBackContrast(ratios, enhanced));
+}
+
+let navigationContrastTimer = null;
+function scheduleNavigationContrastUpdate() {
+    const backVisible = backButtonIsVisible();
+    const topVisible = scrollTopButtonIsVisible();
+    if (!backVisible) dom.btnMobileBack?.classList.remove('needs-contrast');
+    if (!topVisible) dom.btnScrollTop?.classList.remove('needs-contrast');
+    if (!backVisible && !topVisible) {
+        if (navigationContrastTimer !== null) clearTimeout(navigationContrastTimer);
+        navigationContrastTimer = null;
         return;
     }
-    if (backContrastTimer !== null) return;
+    if (navigationContrastTimer !== null) return;
 
-    backContrastTimer = setTimeout(() => {
-        backContrastTimer = null;
-        if (!backButtonIsVisible()) return;
-        const icon = dom.btnMobileBack.querySelector('svg');
-        const rect = icon?.getBoundingClientRect();
-        if (rect?.width && rect.height) {
-            const points = [[0.25, 0.5], [0.5, 0.5], [0.75, 0.5], [0.4, 0.35], [0.4, 0.65]];
-            const ratios = points.map(([x, y]) => sampleBackArrow(rect.left + rect.width * x, rect.top + rect.height * y));
-            const enhanced = dom.btnMobileBack.classList.contains('needs-contrast');
-            dom.btnMobileBack.classList.toggle('needs-contrast', needsBackContrast(ratios, enhanced));
-        }
-        if (viewMode === 'VIEWER') scheduleBackContrastUpdate();
+    navigationContrastTimer = setTimeout(() => {
+        navigationContrastTimer = null;
+        if (backButtonIsVisible()) updateNavigationContrast(dom.btnMobileBack, backArrowPoints);
+        if (scrollTopButtonIsVisible()) updateNavigationContrast(dom.btnScrollTop, scrollTopArrowPoints);
+        if (viewMode === 'VIEWER' && backButtonIsVisible()) scheduleNavigationContrastUpdate();
     }, 160);
 }
 
@@ -1123,20 +1136,25 @@ function updateGridNavigation() {
             button.setAttribute('aria-hidden', String(!visible));
         }
     }
-    scheduleBackContrastUpdate();
+    scheduleNavigationContrastUpdate();
 }
 
 function markGridThumbnailLoaded(canvas, success = true) {
     canvas._thumbnailReady = success;
     canvas.classList.add('loaded');
-    if (viewMode === 'GRID') scheduleBackContrastUpdate();
+    if (viewMode === 'GRID') scheduleNavigationContrastUpdate();
 }
 
 dom.gridArea.addEventListener('scroll', updateGridNavigation, { passive: true });
 window.addEventListener('resize', updateGridNavigation, { passive: true });
-document.addEventListener('visibilitychange', scheduleBackContrastUpdate);
+document.addEventListener('visibilitychange', scheduleNavigationContrastUpdate);
 dom.gridArea.addEventListener('transitionend', event => {
     if (event.target.matches('canvas.loaded, .grid-search-input-wrapper')) updateGridNavigation();
+});
+dom.btnScrollTop?.addEventListener('transitionend', event => {
+    if (event.target === dom.btnScrollTop && event.propertyName === 'transform' && scrollTopButtonIsVisible()) {
+        scheduleNavigationContrastUpdate();
+    }
 });
 dom.btnScrollTop?.addEventListener('click', event => {
     event.stopPropagation();
@@ -6949,7 +6967,7 @@ const uiObserver = new MutationObserver((mutations) => {
             const hasUiHidden = dom.body.classList.contains('ui-hidden');
 
             if (hadUiHidden === hasUiHidden) return;
-            scheduleBackContrastUpdate();
+            scheduleNavigationContrastUpdate();
 
             if (!hasUiHidden && viewMode === 'VIEWER') {
                 startUiHideEngine();
