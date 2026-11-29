@@ -10,19 +10,26 @@
     async function process() {
       if (processing) return;
       processing = true;
-      while (queue.length > 0) {
-        var task = queue.shift();
-        if (task.isValid()) {
+      try {
+        while (queue.length > 0) {
+          var task = queue.shift();
           try {
+            if (!task.isValid()) {
+              if (task.onCancel) await task.onCancel();
+              continue;
+            }
             await task.run();
           } catch (err) {
-            onError(err);
+            try {
+              onError(err);
+            } catch (_) {
+            }
           }
-        } else if (task.onCancel) {
-          task.onCancel();
         }
+      } finally {
+        processing = false;
+        if (queue.length > 0) void process();
       }
-      processing = false;
     }
 
     function enqueue(isValid, run, onCancel) {

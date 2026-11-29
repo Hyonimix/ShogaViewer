@@ -123,11 +123,23 @@
       var promise = new Promise(function (resolve, reject) {
         var script = document.createElement('script');
         script.src = src;
-        script.onload = resolve;
-        script.onerror = reject;
+        script.onload = function () {
+          script.onload = null;
+          script.onerror = null;
+          resolve();
+        };
+        script.onerror = function () {
+          script.onload = null;
+          script.onerror = null;
+          if (script.parentNode) script.parentNode.removeChild(script);
+          reject(new Error('Failed to load script: ' + src));
+        };
         document.head.appendChild(script);
       });
       loaded.set(src, promise);
+      promise.catch(function () {
+        if (loaded.get(src) === promise) loaded.delete(src);
+      });
       return promise;
     }
     return Object.freeze({ loadScript: loadScript });
