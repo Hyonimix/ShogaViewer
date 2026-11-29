@@ -56,8 +56,30 @@ body, html {
     padding: 10px;
     display: none;
     opacity: 1;
-    transition: opacity 0.3s;
+    transition: opacity 0.3s, color 0.24s ease;
     cursor: pointer;
+}
+#btn-mobile-back svg {
+    position: relative;
+    display: block;
+}
+#btn-mobile-back::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border: 1px solid rgba(255,255,255,0.48);
+    border-radius: 50%;
+    background: rgba(18,18,18,0.82);
+    box-shadow: 0 3px 14px rgba(0,0,0,0.4);
+    opacity: 0;
+    transform: scale(0.84);
+    transition: opacity 0.24s ease, transform 0.32s cubic-bezier(0.22, 1, 0.36, 1);
+    pointer-events: none;
+}
+#btn-mobile-back.needs-contrast { color: #fff; }
+#btn-mobile-back.needs-contrast::before {
+    opacity: 1;
+    transform: scale(1);
 }
 body[data-view-mode="VIEWER"].ui-hidden #btn-mobile-back { opacity: 0; pointer-events: none; }
 
@@ -519,11 +541,47 @@ button:focus-visible, input:focus-visible {
     grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
     gap: 15px;
     overflow-y: auto;
+    overflow-anchor: none;
     background-color: var(--bg-color);
     z-index: 50;
     align-content: start;
     touch-action: pan-y;
     transition: transform 0.3s cubic-bezier(0.25, 1, 0.5, 1);
+}
+
+#btn-scroll-top {
+    position: fixed;
+    right: calc(20px + env(safe-area-inset-right, 0px));
+    bottom: calc(20px + env(safe-area-inset-bottom, 0px));
+    z-index: 80;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    border: 1px solid rgba(255,255,255,0.25);
+    border-radius: 50%;
+    background: rgba(24,24,24,0.92);
+    color: var(--text-primary);
+    box-shadow: 0 4px 16px rgba(0,0,0,0.4);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(12px) scale(0.92);
+    transition: opacity 0.24s ease, transform 0.32s cubic-bezier(0.22, 1, 0.36, 1),
+        visibility 0s linear 0.32s, background-color 0.2s;
+}
+body[data-view-mode="GRID"] #btn-scroll-top.is-visible {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateY(0) scale(1);
+    transition-delay: 0s;
+}
+#btn-scroll-top:active { background-color: var(--accent); }
+@media (max-aspect-ratio: 9/16) {
+    #btn-scroll-top { bottom: calc(84px + env(safe-area-inset-bottom, 0px)); }
+}
+@media (prefers-reduced-motion: reduce) {
+    #btn-mobile-back, #btn-mobile-back::before, #btn-scroll-top { transition: none; }
 }
 
 #grid-area::-webkit-scrollbar {
@@ -1024,6 +1082,11 @@ body.animating #viewer-content { transition: transform 0.25s ease-out; }
     <svg viewBox="0 0 24 24" width="24" height="24" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
         <line x1="19" y1="12" x2="5" y2="12"></line>
         <polyline points="12 19 5 12 12 5"></polyline>
+    </svg>
+</button>
+<button id="btn-scroll-top" type="button" aria-label="Scroll to top" title="Scroll to top" aria-hidden="true" tabindex="-1">
+    <svg viewBox="0 0 24 24" width="22" height="22" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 19V5M5 12l7-7 7 7"></path>
     </svg>
 </button>
 

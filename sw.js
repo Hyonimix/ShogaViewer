@@ -1,4 +1,4 @@
-const CACHE_NAME = 'shoga-viewer-v3';
+const CACHE_NAME = 'shoga-viewer-v6';
 const SHELL_ASSETS = ['./', './index.html', './manifest.json', './app.js'];
 
 self.addEventListener('install', event => {
@@ -63,6 +63,7 @@ async function fetchAndCache(request, cache) {
         responseUrl.pathname === requestUrl.pathname &&
         !/\b(?:no-store|private)\b/i.test(cacheControl)) {
         try { await cache.put(request, response.clone()); } catch (error) {
+
             console.warn('[Shoga offline cache]', error?.message || error);
         }
     }
@@ -80,6 +81,8 @@ self.addEventListener('fetch', event => {
         /\/(?:Users|Items|Videos|Audio|Sessions|System)\//i.test(url.pathname)) return;
 
     if (request.mode === 'navigate') {
+
+
         if (!isAppShellNavigation(url)) return;
         event.respondWith((async () => {
             const cache = await openAppCache();

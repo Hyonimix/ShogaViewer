@@ -20,9 +20,12 @@
             }
             await task.run();
           } catch (err) {
+
+
             try {
               onError(err);
             } catch (_) {
+
             }
           }
         }
