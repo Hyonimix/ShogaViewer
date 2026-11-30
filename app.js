@@ -1204,8 +1204,11 @@ function updateGridNavigation() {
 
 function markGridThumbnailLoaded(canvas, success = true) {
     canvas._thumbnailReady = success;
-    if (success) canvas._shogaPixelRevision = {};
-    if (success) rememberGridPreview(canvas);
+    if (success) {
+        canvas._shogaPixelRevision = {};
+        setGridThumbnailGeometry(canvas, canvas.width / canvas.height);
+        rememberGridPreview(canvas);
+    }
     canvas.classList.toggle('thumbnail-failed', !success);
     canvas.classList.add('loaded');
     if (viewMode === 'GRID') scheduleNavigationContrastUpdate();
@@ -1731,8 +1734,10 @@ const localPreviewSizes = new WeakMap();
 let activeMediumThumbnail = null;
 let mediumThumbnailTimer = null;
 let remoteUpgradeAfter = 0;
+let activeGridThumbnailFade = null;
 
 function cancelMediumGridThumbnail() {
+    cancelGridThumbnailFade();
     clearTimeout(mediumThumbnailTimer);
     mediumThumbnailTimer = null;
     activeMediumThumbnail?.controller.abort();
@@ -1858,6 +1863,7 @@ async function stageThumbnail(file, size, tier, signal, videoFrame = null) {
 }
 
 function discardOffscreenGridThumbnail(canvas) {
+    if (activeGridThumbnailFade?.staged === canvas) cancelGridThumbnailFade();
     const file = canvas.fileData;
     upgradedGridThumbnails.delete(canvas);
     nearbyMediumThumbnails.delete(canvas);
@@ -1869,6 +1875,9 @@ function discardOffscreenGridThumbnail(canvas) {
     canvas.width = canvas.height = 1;
     canvas._thumbnailReady = false;
     delete canvas._shogaThumbnailTier;
+    delete canvas._shogaGridAspect;
+    canvas.style.removeProperty('--thumbnail-aspect');
+    canvas.style.removeProperty('--thumbnail-inverse-aspect');
     canvas.classList.remove('loaded');
     if (isCurrentGridThumbnail(canvas, file)) {
         lazyThumbnailObserver.unobserve(canvas);
@@ -1876,7 +1885,53 @@ function discardOffscreenGridThumbnail(canvas) {
     }
 }
 
+function setGridThumbnailGeometry(canvas, aspect) {
+    if (!(Number.isFinite(aspect) && aspect > 0)) return;
+    canvas._shogaGridAspect = aspect;
+    canvas.style.setProperty('--thumbnail-aspect', aspect);
+    canvas.style.setProperty('--thumbnail-inverse-aspect', 1 / aspect);
+}
+
+function cancelGridThumbnailFade() {
+    const fade = activeGridThumbnailFade;
+    if (!fade) return;
+    activeGridThumbnailFade = null;
+    clearTimeout(fade.timer);
+    fade.previous.removeEventListener('animationend', fade.finish);
+    fade.previous.remove();
+    fade.previous.width = fade.previous.height = 0;
+}
+
+function startGridThumbnailFade(previous, staged, file, aspect) {
+    try {
+        if (viewMode !== 'GRID' || document.hidden ||
+            typeof matchMedia !== 'function' ||
+            matchMedia('(prefers-reduced-motion: reduce)').matches ||
+            !Number.isFinite(visibleGridThumbnailPriority(staged, file))) return false;
+        const fade = { previous, staged, timer: null, finish: null };
+        fade.finish = () => {
+            if (activeGridThumbnailFade === fade) cancelGridThumbnailFade();
+        };
+        activeGridThumbnailFade = fade;
+        setGridThumbnailGeometry(previous, aspect);
+        previous.className = 'thumbnail-crossfade';
+        previous._thumbnailReady = false;
+        previous.fileData = null;
+        previous.setAttribute('aria-hidden', 'true');
+        previous.addEventListener('animationend', fade.finish, { once: true });
+        staged.after(previous);
+        fade.timer = setTimeout(fade.finish, 220);
+        return true;
+    } catch (_) {
+        if (activeGridThumbnailFade?.previous === previous) cancelGridThumbnailFade();
+        return false;
+    }
+}
+
 function commitGridThumbnail(canvas, staged, file, tier) {
+    cancelGridThumbnailFade();
+    const aspect = canvas._shogaGridAspect || canvas.width / canvas.height;
+    setGridThumbnailGeometry(staged, aspect);
     staged.className = canvas.className;
     staged.fileData = file;
     staged._thumbnailReady = true;
@@ -1889,7 +1944,9 @@ function commitGridThumbnail(canvas, staged, file, tier) {
     lazyThumbnailObserver.observe(staged);
     nearbyMediumThumbnails.delete(canvas);
     nearbyMediumThumbnails.set(staged, file);
-    canvas.width = canvas.height = 0;
+    if (!startGridThumbnailFade(canvas, staged, file, aspect)) {
+        canvas.width = canvas.height = 0;
+    }
 }
 
 async function pumpMediumGridThumbnail() {

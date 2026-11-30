@@ -647,6 +647,43 @@ body[data-view-mode="GRID"] #btn-scroll-top.is-visible {
     transition: opacity 0.3s ease;
 }
 
+.grid-item canvas[style*="--thumbnail-aspect"] {
+    inset: 50% auto auto 50%;
+    width: max(100%, calc(var(--grid-tile-size, 120px) * var(--thumbnail-aspect)));
+    height: max(100%, calc(var(--grid-tile-size, 120px) * var(--thumbnail-inverse-aspect)));
+    max-width: none;
+    max-height: none;
+    object-fit: fill;
+    transform: translate(-50%, -50%);
+}
+
+@supports (container-type: size) and (width: 1cqw) and (height: 1cqh) {
+    .grid-item {
+        container-type: size;
+    }
+    .grid-item canvas[style*="--thumbnail-aspect"] {
+        width: max(100cqw, calc(100cqh * var(--thumbnail-aspect)));
+        height: max(100cqh, calc(100cqw * var(--thumbnail-inverse-aspect)));
+    }
+}
+
+.grid-item canvas.thumbnail-crossfade {
+    background-color: inherit;
+    opacity: 1;
+    transition: none;
+    animation: thumbnail-upgrade-fade 150ms ease-out both;
+}
+
+@keyframes thumbnail-upgrade-fade {
+    from { opacity: 1; }
+    to { opacity: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .grid-item canvas { transition: none; }
+    .grid-item canvas.thumbnail-crossfade { animation: none; opacity: 0; }
+}
+
 .grid-item canvas.loaded {
     opacity: 1;
 }
@@ -667,6 +704,7 @@ body[data-view-mode="GRID"] #btn-scroll-top.is-visible {
 
 .grid-item .index-badge {
     position: absolute;
+    z-index: 1;
     bottom: 5px;
     right: 5px;
     background: rgba(0,0,0,0.7);
@@ -1615,7 +1653,7 @@ body.animating #viewer-content { transition: transform 0.25s ease-out; }
 <script src="src/bootstrap/app-context.legacy.js"></script>
 <script src="src/bootstrap/app-file-logic.legacy.js"></script>
 <script src="src/bootstrap/app-task-queue.legacy.js"></script>
-<script src="app.js?v=22"></script>
+<script src="app.js?v=23"></script>
 <script type="module" src="src/bootstrap/runtime-bridge.js"></script>
 <script type="module" src="src/bootstrap/enhancements.js"></script>
 </body>
