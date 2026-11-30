@@ -875,6 +875,24 @@ async function saveBookmarkToDB(bookmark) {
     } catch (e) { throw e; }
 }
 
+async function updateStoredBookmark(id, changes) {
+    const db = await initDB();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE_BOOKMARKS, 'readwrite');
+        const store = tx.objectStore(STORE_BOOKMARKS);
+        const request = store.get(id);
+        let updated = false;
+        request.onsuccess = () => {
+            if (!request.result) return;
+            store.put({ ...request.result, ...changes });
+            updated = true;
+        };
+        tx.oncomplete = () => resolve(updated);
+        tx.onabort = () => reject(tx.error);
+        tx.onerror = () => reject(tx.error);
+    });
+}
+
 async function loadBookmarksFromDB() {
     try {
         const db = await initDB();
@@ -1186,6 +1204,8 @@ function updateGridNavigation() {
 
 function markGridThumbnailLoaded(canvas, success = true) {
     canvas._thumbnailReady = success;
+    if (success) canvas._shogaPixelRevision = {};
+    if (success) rememberGridPreview(canvas);
     canvas.classList.toggle('thumbnail-failed', !success);
     canvas.classList.add('loaded');
     if (viewMode === 'GRID') scheduleNavigationContrastUpdate();
@@ -1367,13 +1387,22 @@ const lazyThumbnailObserver = new IntersectionObserver((entries) => {
     for (const entry of entries) {
         const canvas = entry.target;
         const file = canvas.fileData;
-        if (entry.isIntersecting && isCurrentGridThumbnail(canvas, file) && !canvas.classList.contains('loaded')) {
-            gridThumbnailScheduler.enqueue(canvas, file);
+        if (entry.isIntersecting && isCurrentGridThumbnail(canvas, file)) {
+            if (canvas._thumbnailReady) {
+                nearbyMediumThumbnails.set(canvas, file);
+            } else if (!canvas.classList.contains('loaded')) {
+                cancelMediumGridThumbnail();
+                gridThumbnailScheduler.enqueue(canvas, file);
+            }
         } else {
+            nearbyMediumThumbnails.delete(canvas);
+            gridThumbnailAttempts.delete(canvas);
+            if (activeMediumThumbnail?.canvas === canvas) cancelMediumGridThumbnail();
             gridThumbnailScheduler.remove(canvas);
         }
     }
     void gridThumbnailScheduler.pump();
+    scheduleMediumGridThumbnail();
 }, { root: dom.gridArea, rootMargin: '200px' });
 
 async function processLightweightQueue() {
@@ -1453,7 +1482,23 @@ function thumbnailImageDimensions(bytes) {
     return null;
 }
 
+const localThumbnailDimensions = new WeakMap();
+
 async function canParallelizeThumbnail(file, memory) {
+    return !!await boundedLocalThumbnailDimensions(file, memory);
+}
+
+function boundedLocalThumbnailDimensions(file, memory) {
+    if (!file || typeof file !== 'object') return null;
+    let pending = localThumbnailDimensions.get(file);
+    if (!pending) {
+        pending = readBoundedLocalThumbnailDimensions(file, memory);
+        localThumbnailDimensions.set(file, pending);
+    }
+    return pending;
+}
+
+async function readBoundedLocalThumbnailDimensions(file, memory) {
     if (!file || file.isJellyfin || !Number.isFinite(file.size) || file.size <= 0 ||
         file.size > 4 * 1024 * 1024 ||
         !(/^(image\/(?:jpeg|png))$/i.test(file.type || '') || /\.(?:jpe?g|png)$/i.test(file.name || ''))) return false;
@@ -1471,9 +1516,9 @@ async function canParallelizeThumbnail(file, memory) {
         if (!buffer) return false;
         const dimensions = thumbnailImageDimensions(new Uint8Array(buffer));
         const maxPixels = memory >= 4 ? 6_000_000 : 4_000_000;
-        return !!dimensions && dimensions[0] * dimensions[1] <= maxPixels &&
+        return dimensions && dimensions[0] * dimensions[1] <= maxPixels &&
             Math.max(...dimensions) <= 8192 &&
-            Math.max(...dimensions) / Math.min(...dimensions) <= 8;
+            Math.max(...dimensions) / Math.min(...dimensions) <= 8 ? dimensions : null;
     } catch (_) {
         return false;
     }
@@ -1566,7 +1611,7 @@ function reportThumbnailError(file, canvas, error) {
 
 function paintThumbnailFallback(canvas, size) {
     canvas.width = canvas.height = size;
-    const ctx = getCanvas2DContext(canvas);
+    const ctx = canvas.getContext('2d', { alpha: true });
     if (ctx) {
         ctx.fillStyle = '#1e1e1e';
         ctx.fillRect(0, 0, size, size);
@@ -1579,6 +1624,7 @@ const pendingRemoteThumbnailRetries = new Map();
 let remoteThumbnailRetryTimer = null;
 
 function cancelRemoteThumbnailTransfers() {
+    cancelMediumGridThumbnail();
     for (const controller of activeRemoteThumbnails.values()) controller.abort();
 }
 
@@ -1615,6 +1661,7 @@ function scheduleRemoteThumbnailRetry(file, canvas, error) {
 function resumeRemoteThumbnailTransfers() {
     pumpRemoteThumbnailRetries();
     void gridThumbnailScheduler.pump();
+    scheduleMediumGridThumbnail();
 }
 
 function remoteThumbnailConcurrency(memory, cores) {
@@ -1635,23 +1682,25 @@ async function runGridThumbnail(file, canvas) {
     }
 }
 
+function gridThumbnailPriority(canvas, file) {
+    const item = canvas.parentElement;
+    if (!item) return Infinity;
+    const viewport = dom.gridArea.getBoundingClientRect();
+    const tile = item.getBoundingClientRect();
+    if (!tile.width || !tile.height || !viewport.height) return Infinity;
+    const distance = Math.max(0, viewport.top - tile.bottom, tile.top - viewport.bottom);
+    if (distance > 200) return Infinity;
+    return (distance ? 100000 + distance * 100 : Math.abs(tile.top - viewport.top)) +
+        (!file.isJellyfin && isVideoFileLike(file) ? 10000 : 0);
+}
+
 const gridThumbnailScheduler = createGridThumbnailScheduler({
     getLimit: () => dirStack[dirStack.length - 1]?.isJellyfin ?
         remoteThumbnailConcurrency(navigator.deviceMemory || 2, navigator.hardwareConcurrency || 2) :
         thumbnailConcurrency(navigator.deviceMemory || 2, navigator.hardwareConcurrency || 2),
     isReady: () => viewMode === 'GRID' && !document.hidden && !activeJellyfinFolderController,
     isValid: canvas => isCurrentGridThumbnail(canvas, canvas.fileData) && !canvas.classList.contains('loaded'),
-    getPriority: (canvas, file) => {
-        const item = canvas.parentElement;
-        if (!item) return Infinity;
-        const viewport = dom.gridArea.getBoundingClientRect();
-        const tile = item.getBoundingClientRect();
-        if (!tile.width || !tile.height || !viewport.height) return Infinity;
-        const distance = Math.max(0, viewport.top - tile.bottom, tile.top - viewport.bottom);
-        if (distance > 200) return Infinity;
-        return (distance ? 100000 + distance * 100 : Math.abs(tile.top - viewport.top)) +
-            (!file.isJellyfin && isVideoFileLike(file) ? 10000 : 0);
-    },
+    getPriority: gridThumbnailPriority,
     classify: file => file.isJellyfin || (!isVideoFileLike(file) && canParallelizeThumbnail(file, navigator.deviceMemory || 2)),
     onStart: canvas => lazyThumbnailObserver.unobserve(canvas),
     run: runGridThumbnail,
@@ -1667,14 +1716,256 @@ const gridThumbnailScheduler = createGridThumbnailScheduler({
                 lightweightPreloadQueue.push(index);
             }
         }
+        if (canvas._thumbnailReady && isCurrentGridThumbnail(canvas, file)) lazyThumbnailObserver.observe(canvas);
         if (!gridThumbnailScheduler.hasWork() && lightweightPreloadQueue.length > 0) scheduleLightweightQueuePump();
+        scheduleMediumGridThumbnail();
     },
     onError: reportThumbnailError,
 });
 
+const nearbyMediumThumbnails = new Map();
+const upgradedGridThumbnails = new Set();
+const gridThumbnailAttempts = new WeakMap();
+const nativeGridThumbnails = new WeakSet();
+const localPreviewSizes = new WeakMap();
+let activeMediumThumbnail = null;
+let mediumThumbnailTimer = null;
+let remoteUpgradeAfter = 0;
+
+function cancelMediumGridThumbnail() {
+    clearTimeout(mediumThumbnailTimer);
+    mediumThumbnailTimer = null;
+    activeMediumThumbnail?.controller.abort();
+}
+
+function scheduleMediumGridThumbnail() {
+    if (viewMode !== 'GRID' || document.hidden || activeJellyfinFolderController ||
+        mediumThumbnailTimer !== null || !nearbyMediumThumbnails.size) return;
+    mediumThumbnailTimer = setTimeout(() => {
+        mediumThumbnailTimer = null;
+        void pumpMediumGridThumbnail();
+    }, 240);
+}
+
+function gridThumbnailTierWidth(tier) {
+    return (isLowEndHardware ? [75, 112, 150] : [150, 225, 300])[tier];
+}
+
+function visibleGridThumbnailPriority(canvas, file) {
+    const tile = canvas.parentElement?.getBoundingClientRect();
+    const viewport = dom.gridArea.getBoundingClientRect();
+    if (!tile || tile.bottom <= viewport.top || tile.top >= viewport.bottom ||
+        tile.right <= viewport.left || tile.left >= viewport.right) return Infinity;
+    return gridThumbnailPriority(canvas, file);
+}
+
+function mediumGridThumbnailAllowed(file) {
+    if (file.isBroken) return false;
+    const connection = navigator.connection;
+    return !file.isJellyfin || (Date.now() >= remoteUpgradeAfter && !connection?.saveData &&
+        !['slow-2g', '2g', '3g'].includes(connection?.effectiveType) &&
+        !pendingRemoteThumbnailRetries.size && !activeRemoteThumbnails.size);
+}
+
+async function boundedRemotePreviewBitmap(file, width, quality, signal) {
+    const blob = await jellyfinImageBlob(file, width, signal, {
+        thumbnail: true, maxHeight: width * 4, quality,
+        allowOriginalFallback: false, thumbnailFormat: null, priority: 'low', timeoutMs: 6000,
+    });
+    const bytes = new Uint8Array(await blob.slice(0, 65536).arrayBuffer());
+    const [w, h] = jellyfinOriginalImageInfo(bytes)?.dimensions || [];
+    if (!(w > 0 && h > 0 && w <= width && h <= width * 4) || signal?.aborted) {
+        throw new Error('Remote thumbnail dimensions exceed the requested bounds.');
+    }
+    return decodeThumbnailBitmap(blob, undefined, signal);
+}
+
+function thumbnailTargetWidth(size, width, height) {
+    return Math.max(1, Math.floor(Math.min(width, size, size * 4 * width / height)));
+}
+
+function boundedLocalPreviewSize(file) {
+    if (!localPreviewSizes.has(file)) localPreviewSizes.set(file, readLocalPreviewSize(file));
+    return localPreviewSizes.get(file);
+}
+
+async function readLocalPreviewSize(file) {
+    const memory = isLowEndHardware ? 2 : navigator.deviceMemory || 2;
+    if (!(file.size > 0 && file.size <= 4 * 1024 * 1024)) return null;
+    const deadline = createJellyfinRequestDeadline(undefined, 2000);
+    try {
+        const bytes = await deadline.race(async () => new Uint8Array(await file.slice(0, 65536).arrayBuffer()));
+        const info = jellyfinOriginalImageInfo(bytes);
+        let [width, height] = info?.dimensions || [];
+        if (!(width > 0 && height > 0 && width * height <= (memory >= 4 ? 6_000_000 : 4_000_000) &&
+            Math.max(width, height) <= 8192)) return null;
+        if (info.mime === 'image/jpeg' && adaptiveJpegOrientation(bytes) >= 5) [width, height] = [height, width];
+        return [width, height];
+    } catch (_) {
+        return null;
+    } finally {
+        deadline.dispose();
+    }
+}
+
+function localPreviewOptions(size, dimensions, quality) {
+    const [width, height] = dimensions;
+    const target = thumbnailTargetWidth(size, width, height);
+    return target < width || height > size * 4 ? {
+        resizeWidth: target,
+        resizeHeight: Math.max(1, Math.min(size * 4, Math.round(height * target / width))),
+        resizeQuality: quality,
+    } : undefined;
+}
+
+async function stageThumbnail(file, size, tier, signal, videoFrame = null) {
+    const canvas = document.createElement('canvas');
+    let bitmap;
+    try {
+        if (file.isJellyfin && !videoFrame) {
+            bitmap = await boundedRemotePreviewBitmap(file, size, tier === 1 ? 65 : 80, signal);
+        } else if (isVideoFileLike(file)) {
+            if (videoFrame) {
+                drawBoundedThumbnail(videoFrame, canvas, size, videoFrame.videoWidth, videoFrame.videoHeight);
+            } else if (!file.isJellyfin && file.size > 0 &&
+                file.size <= (isLowEndHardware ? 32 : 96) * 1024 * 1024) {
+                await withLocalThumbnailFrame(file, signal, video => {
+                    const width = video.videoWidth, height = video.videoHeight;
+                    if (width * height > (isLowEndHardware ? 2_100_000 : 8_400_000)) {
+                        throw new Error('Video frame exceeds preview limits.');
+                    }
+                    drawBoundedThumbnail(video, canvas, size, width, height);
+                });
+            } else {
+                throw new Error('Video preview source exceeds local limits.');
+            }
+        } else {
+            const dimensions = await boundedLocalPreviewSize(file);
+            if (!dimensions || signal?.aborted) throw new Error('Local preview source unavailable.');
+            const native = !localPreviewOptions(size, dimensions, 'high');
+            bitmap = await decodeThumbnailBitmap(file, localPreviewOptions(size, dimensions, tier === 1 ? 'medium' : 'high'), signal);
+            if (native) nativeGridThumbnails.add(canvas);
+        }
+        if (signal?.aborted) throw new Error('Preview canceled.');
+        if (bitmap) drawBoundedThumbnail(bitmap, canvas, size, bitmap.width, bitmap.height);
+        return canvas;
+    } catch (error) {
+        canvas.width = canvas.height = 0;
+        throw error;
+    } finally {
+        bitmap?.close?.();
+    }
+}
+
+function discardOffscreenGridThumbnail(canvas) {
+    const file = canvas.fileData;
+    upgradedGridThumbnails.delete(canvas);
+    nearbyMediumThumbnails.delete(canvas);
+    gridThumbnailAttempts.delete(canvas);
+    if (viewerGridPreviews.get(file)?.deref() === canvas) {
+        viewerGridPreviews.delete(file);
+        forgetViewerPreviewPixels(file);
+    }
+    canvas.width = canvas.height = 1;
+    canvas._thumbnailReady = false;
+    delete canvas._shogaThumbnailTier;
+    canvas.classList.remove('loaded');
+    if (isCurrentGridThumbnail(canvas, file)) {
+        lazyThumbnailObserver.unobserve(canvas);
+        lazyThumbnailObserver.observe(canvas);
+    }
+}
+
+function commitGridThumbnail(canvas, staged, file, tier) {
+    staged.className = canvas.className;
+    staged.fileData = file;
+    staged._thumbnailReady = true;
+    staged._shogaThumbnailTier = tier;
+    staged._shogaPixelRevision = {};
+    canvas.replaceWith(staged);
+    upgradedGridThumbnails.delete(canvas);
+    upgradedGridThumbnails.add(staged);
+    lazyThumbnailObserver.unobserve(canvas);
+    lazyThumbnailObserver.observe(staged);
+    nearbyMediumThumbnails.delete(canvas);
+    nearbyMediumThumbnails.set(staged, file);
+    canvas.width = canvas.height = 0;
+}
+
+async function pumpMediumGridThumbnail() {
+    if (activeMediumThumbnail || viewMode !== 'GRID' || document.hidden || activeJellyfinFolderController ||
+        gridThumbnailScheduler.hasWork()) return;
+    if (isLightweightPreloading) {
+        scheduleMediumGridThumbnail();
+        return;
+    }
+    for (const canvas of upgradedGridThumbnails) {
+        if (!isCurrentGridThumbnail(canvas, canvas.fileData)) discardOffscreenGridThumbnail(canvas);
+    }
+
+    const visibleCount = Array.from(nearbyMediumThumbnails).filter(([canvas, file]) => isCurrentGridThumbnail(canvas, file) && canvas._thumbnailReady && Number.isFinite(visibleGridThumbnailPriority(canvas, file))).length;
+    const width = gridThumbnailTierWidth(2);
+    const cacheLimit = Math.min(Math.floor((isLowEndHardware ? 24 : 96) * 1024 * 1024 / (16 * width * width)), Math.max(isLowEndHardware ? 8 : 20, visibleCount));
+    let selected;
+    for (const [canvas, file] of nearbyMediumThumbnails) {
+        if (!isCurrentGridThumbnail(canvas, file) || !canvas._thumbnailReady || !mediumGridThumbnailAllowed(file)) continue;
+        const tier = (canvas._shogaThumbnailTier || 0) + 1;
+        if (tier > 2 || gridThumbnailAttempts.get(canvas) === gridThumbnailEpoch) continue;
+        const priority = visibleGridThumbnailPriority(canvas, file);
+        if (!Number.isFinite(priority)) continue;
+        const eviction = !upgradedGridThumbnails.has(canvas) && !nativeGridThumbnails.has(canvas) &&
+            upgradedGridThumbnails.size >= cacheLimit ?
+            Array.from(upgradedGridThumbnails).find(other =>
+                !Number.isFinite(visibleGridThumbnailPriority(other, other.fileData))) : null;
+        if (eviction === undefined) continue;
+        if (!selected || tier < selected.tier || (tier === selected.tier && priority < selected.priority)) {
+            selected = { canvas, file, tier, priority, eviction };
+        }
+    }
+    if (!selected) return;
+
+    const { canvas, file, tier, eviction } = selected;
+    const epoch = gridThumbnailEpoch;
+    const controller = new AbortController();
+    activeMediumThumbnail = { canvas, controller };
+    const signal = controller.signal;
+    const canPaint = () => !signal.aborted && epoch === gridThumbnailEpoch &&
+        viewMode === 'GRID' && !document.hidden && !activeJellyfinFolderController &&
+        !gridThumbnailScheduler.hasWork() && nearbyMediumThumbnails.get(canvas) === file &&
+        isCurrentGridThumbnail(canvas, file) && Number.isFinite(visibleGridThumbnailPriority(canvas, file)) &&
+        mediumGridThumbnailAllowed(file);
+    let staged;
+    try {
+        if (nativeGridThumbnails.has(canvas)) {
+            canvas._shogaThumbnailTier = tier;
+            return;
+        }
+        staged = await stageThumbnail(file, gridThumbnailTierWidth(tier), tier, signal);
+        if (!canPaint() || (eviction && Number.isFinite(visibleGridThumbnailPriority(eviction, eviction.fileData)))) return;
+        if (isVideoFileLike(file)) drawVideoThumbnailPlaySymbol(staged.getContext('2d'), staged);
+        commitGridThumbnail(canvas, staged, file, tier);
+        const committed = staged;
+        staged = null;
+        if (eviction) discardOffscreenGridThumbnail(eviction);
+        rememberGridPreview(committed, true);
+        scheduleNavigationContrastUpdate();
+    } catch (error) {
+        if (canPaint()) gridThumbnailAttempts.set(canvas, epoch);
+        if (file.isJellyfin && error?.status === 429) {
+            remoteUpgradeAfter = Date.now() + Math.max(3000, error.retryAfterMs || 0);
+        }
+    } finally {
+        if (staged) staged.width = staged.height = 0;
+        activeMediumThumbnail = null;
+        scheduleMediumGridThumbnail();
+    }
+}
+
 function resetGridThumbnailObservation() {
     ++gridThumbnailEpoch;
     lazyThumbnailObserver.disconnect();
+    nearbyMediumThumbnails.clear();
+    cancelMediumGridThumbnail();
     gridThumbnailScheduler.clear();
     cancelRemoteThumbnailTransfers();
     activeRemoteThumbnails.clear();
@@ -1684,10 +1975,13 @@ function resetGridThumbnailObservation() {
 }
 
 dom.gridArea.addEventListener('scroll', () => {
+    cancelMediumGridThumbnail();
     void gridThumbnailScheduler.pump();
+    scheduleMediumGridThumbnail();
 }, { passive: true });
 document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && viewMode === 'GRID') resumeRemoteThumbnailTransfers();
+    if (document.hidden) cancelMediumGridThumbnail();
+    else if (viewMode === 'GRID') resumeRemoteThumbnailTransfers();
 });
 
 async function decodeThumbnailBitmap(blob, options, signal) {
@@ -1735,13 +2029,68 @@ function drawBoundedThumbnail(source, canvas, size, width, height) {
     const scale = Math.min(1, size / width, size * 4 / height);
     canvas.width = Math.max(1, Math.round(width * scale));
     canvas.height = Math.max(1, Math.round(height * scale));
-    const ctx = getCanvas2DContext(canvas);
+    const ctx = canvas.getContext('2d', { alpha: true });
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
     return ctx;
 }
 
+function withLocalThumbnailFrame(file, signal, draw) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) { reject(new Error('Video preview canceled.')); return; }
+        const video = document.createElement('video');
+        const sourceUrl = URL.createObjectURL(file);
+        let completed = false;
+        let seeking = false;
+        const cancel = () => finish(new Error('Video preview canceled.'));
+        const timeout = setTimeout(cancel, 7000);
+
+        function finish(error) {
+            if (completed) return;
+            completed = true;
+            clearTimeout(timeout);
+            signal?.removeEventListener('abort', cancel);
+            video.onloadedmetadata = video.onloadeddata = video.onseeked = video.onerror = null;
+            video.pause();
+            video.removeAttribute('src');
+            video.load();
+            URL.revokeObjectURL(sourceUrl);
+            if (error) reject(error);
+            else resolve();
+        }
+
+        function drawFrame() {
+            if (completed || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+            try {
+                draw(video);
+                finish();
+            } catch (error) {
+                finish(error);
+            }
+        }
+
+        signal?.addEventListener('abort', cancel, { once: true });
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = 'auto';
+        video.onloadedmetadata = () => {
+            if (Number.isFinite(video.duration) && video.duration > 2) {
+                try {
+                    video.currentTime = Math.min(1, video.duration / 2);
+                    seeking = video.seeking;
+                } catch (_) { }
+            }
+        };
+        video.onloadeddata = () => { if (!seeking) drawFrame(); };
+        video.onseeked = () => { seeking = false; drawFrame(); };
+        video.onerror = () => finish(new Error('Video preview unavailable.'));
+        video.src = sourceUrl;
+        video.load();
+    });
+}
+
 async function generateHighPerfThumbnail(file, canvas, signal) {
-    const THUMB_SIZE = isLowEndHardware ? 75 : 150;
+    const THUMB_SIZE = gridThumbnailTierWidth(0);
     if (!isCurrentGridThumbnail(canvas, file)) return;
 
     if (file.isJellyfin) {
@@ -1768,78 +2117,31 @@ async function generateHighPerfThumbnail(file, canvas, signal) {
     }
 
     if (isVideoFileLike(file)) {
-        return new Promise(resolve => {
-            if (!isCurrentGridThumbnail(canvas, file)) { resolve(); return; }
-            const video = document.createElement('video');
-            const sourceUrl = URL.createObjectURL(file);
-            let completed = false;
-            const timeout = setTimeout(() => finish(false), 7000);
-
-            function finish(success) {
-                if (completed) return;
-                completed = true;
-                clearTimeout(timeout);
-                video.onloadedmetadata = null;
-                video.onloadeddata = null;
-                video.onseeked = null;
-                video.onerror = null;
-                video.pause();
-                video.removeAttribute('src');
-                video.load();
-                URL.revokeObjectURL(sourceUrl);
-                try {
-                    if (isCurrentGridThumbnail(canvas, file)) {
-                        if (!success) paintThumbnailFallback(canvas, THUMB_SIZE);
-                        markGridThumbnailLoaded(canvas, success);
-                    }
-                } catch (error) {
-                    reportThumbnailError(file, canvas, error);
-                } finally {
-                    resolve();
-                }
-            }
-
-            function drawFrame() {
-                if (completed || !isCurrentGridThumbnail(canvas, file)) { finish(false); return; }
-                if (!video.videoWidth || !video.videoHeight) return;
-                try {
-                    const ctx = drawBoundedThumbnail(video, canvas, THUMB_SIZE, video.videoWidth, video.videoHeight);
-                    drawVideoThumbnailPlaySymbol(ctx, canvas);
-                    finish(true);
-                } catch (error) {
-                    console.warn('[Local video thumbnail]', error?.message || error);
-                    finish(false);
-                }
-            }
-
-            video.muted = true;
-            video.playsInline = true;
-            video.preload = 'metadata';
-            let seekingPreviewFrame = false;
-            video.onloadedmetadata = () => {
-                if (Number.isFinite(video.duration) && video.duration > 2) {
-                    try {
-                        seekingPreviewFrame = true;
-                        video.currentTime = Math.min(1, video.duration / 2);
-                    } catch (error) {
-                        seekingPreviewFrame = false;
-                    }
-                }
-            };
-            video.onloadeddata = () => {
-                if (!seekingPreviewFrame) drawFrame();
-            };
-            video.onseeked = drawFrame;
-            video.onerror = () => finish(false);
-            video.src = sourceUrl;
-            video.load();
-        });
+        let success = false;
+        try {
+            await withLocalThumbnailFrame(file, signal, video => {
+                if (!isCurrentGridThumbnail(canvas, file)) return;
+                const ctx = drawBoundedThumbnail(video, canvas, THUMB_SIZE, video.videoWidth, video.videoHeight);
+                drawVideoThumbnailPlaySymbol(ctx, canvas);
+                success = true;
+            });
+        } catch (_) {
+            if (isCurrentGridThumbnail(canvas, file)) paintThumbnailFallback(canvas, THUMB_SIZE);
+        } finally {
+            if (isCurrentGridThumbnail(canvas, file)) markGridThumbnailLoaded(canvas, success);
+        }
+        return;
     }
 
     if (!isCurrentGridThumbnail(canvas, file)) return;
     let bitmap = null;
     try {
-        bitmap = await decodeThumbnailBitmap(file, { resizeWidth: THUMB_SIZE, resizeQuality: 'low' });
+        const dimensions = await boundedLocalPreviewSize(file);
+        if (!isCurrentGridThumbnail(canvas, file)) return;
+        const options = dimensions ? localPreviewOptions(THUMB_SIZE, dimensions, 'low') :
+            { resizeWidth: THUMB_SIZE, resizeQuality: 'low' };
+        bitmap = await decodeThumbnailBitmap(file, options);
+        if (dimensions && !options && isCurrentGridThumbnail(canvas, file)) nativeGridThumbnails.add(canvas);
         if (!isCurrentGridThumbnail(canvas, file)) return;
         drawBoundedThumbnail(bitmap, canvas, THUMB_SIZE, bitmap.width, bitmap.height);
         markGridThumbnailLoaded(canvas);
@@ -1908,84 +2210,115 @@ function drawVideoThumbnailPlaySymbol(ctx, canvas) {
     ctx.fill();
 }
 
-async function captureThumbnail() {
-    const group = getSpreadGroup(currentIndex);
+function bookmarkThumbnailOrder(group, direction) {
+    return direction === 'RTL' && group.length === 2 ? [...group].reverse() : group;
+}
 
-    if (group.length === 1) {
-        const gridItem = document.querySelector(`.grid-item[data-index="${group[0]}"] canvas.loaded`);
-        if (gridItem && gridItem._thumbnailReady) return gridItem.toDataURL('image/jpeg', 0.5);
-    } else if (group.length === 2) {
-        const canvasL = document.querySelector(`.grid-item[data-index="${readDir === 'LTR' ? group[0] : group[1]}"] canvas.loaded`);
-        const canvasR = document.querySelector(`.grid-item[data-index="${readDir === 'LTR' ? group[1] : group[0]}"] canvas.loaded`);
-        if (canvasL && canvasR && canvasL._thumbnailReady && canvasR._thumbnailReady) {
-            const tempCanvas = getReusableCanvas();
-            tempCanvas.width = canvasL.width + canvasR.width;
-            tempCanvas.height = Math.max(canvasL.height, canvasR.height);
-            const ctx = tempCanvas.getContext('2d', { alpha: false });
-            ctx.fillStyle = '#000';
-            ctx.fillRect(0, 0, tempCanvas.width, tempCanvas.height);
-            ctx.drawImage(canvasL, 0, (tempCanvas.height - canvasL.height) / 2);
-            ctx.drawImage(canvasR, canvasL.width, (tempCanvas.height - canvasR.height) / 2);
-            const out = tempCanvas.toDataURL('image/jpeg', 0.5);
-            releaseReusableCanvas(tempCanvas);
-            return out;
-        }
-    }
-
-    const canvas = document.createElement('canvas');
-    const ctx = getCanvas2DContext(canvas);
-
-    const THUMB_W = isLowEndHardware ? 100 : 200;
-    const THUMB_W_HALF = isLowEndHardware ? 50 : 100;
-    const THUMB_H_DEFAULT = isLowEndHardware ? 75 : 150;
-
-    const getBmp = async (file, targetWidth) => {
-        if (file.isJellyfin) {
-            return jellyfinImageBitmap(file, targetWidth, { thumbnail: true });
-        }
-        return await createImageBitmap(file, { resizeWidth: targetWidth });
-    };
-
-    let bmp = null, bmpL = null, bmpR = null;
+async function captureThumbnail(group, direction, frameForFile = () => null) {
+    const ordered = bookmarkThumbnailOrder(group, direction);
+    if (!ordered.length || ordered.length > 2 || ordered.some(file => !file)) return null;
+    const size = ordered.length === 2 ? (isLowEndHardware ? 100 : 200) : (isLowEndHardware ? 200 : 400);
+    const output = document.createElement('canvas');
+    const frames = new Map();
+    const gridPages = new Map();
+    const owned = [];
     try {
-        if (group.length === 1) {
-            bmp = await getBmp(files[group[0]], THUMB_W);
-            canvas.width = bmp.width || bmp.naturalWidth;
-            canvas.height = bmp.height || bmp.naturalHeight;
-            ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
-        } else if (group.length === 2) {
-            let idxLeft = readDir === 'LTR' ? group[0] : group[1];
-            let idxRight = readDir === 'LTR' ? group[1] : group[0];
-
-            bmpL = await getBmp(files[idxLeft], THUMB_W_HALF);
-            bmpR = await getBmp(files[idxRight], THUMB_W_HALF);
-
-            const wL = bmpL.width || bmpL.naturalWidth;
-            const hL = bmpL.height || bmpL.naturalHeight;
-            const wR = bmpR.width || bmpR.naturalWidth;
-            const hR = bmpR.height || bmpR.naturalHeight;
-
-            canvas.width = wL + wR;
-            canvas.height = Math.max(hL, hR);
-            ctx.fillStyle = '#000';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-            ctx.drawImage(bmpL, 0, (canvas.height - hL) / 2, wL, hL);
-            ctx.drawImage(bmpR, wL, (canvas.height - hR) / 2, wR, hR);
+        for (const file of ordered.filter(isVideoFileLike)) {
+            const video = frameForFile(file);
+            if (!video || video.readyState < 2 || video.seeking || !video.videoWidth || !video.videoHeight) continue;
+            const frame = document.createElement('canvas');
+            owned.push(frame);
+            try {
+                drawBoundedThumbnail(video, frame, size, video.videoWidth, video.videoHeight);
+                frames.set(file, frame);
+            } catch (_) { }
         }
-        return canvas.toDataURL('image/jpeg', 0.5);
-    } catch (e) {
-        canvas.width = THUMB_W; canvas.height = THUMB_H_DEFAULT;
-        ctx.fillStyle = '#1e1e1e';
-        ctx.fillRect(0, 0, THUMB_W, THUMB_H_DEFAULT);
-        return canvas.toDataURL('image/jpeg', 0.5);
+        for (const file of ordered) {
+            if (frames.has(file)) continue;
+            const grid = getGridPlaceholderCanvas(files.indexOf(file), file);
+            if (grid?._shogaThumbnailTier !== 2) continue;
+            const reusable = grid.width >= size || nativeGridThumbnails.has(grid);
+            if (!reusable && !isVideoFileLike(file)) continue;
+            const snapshot = document.createElement('canvas');
+            owned.push(snapshot);
+            drawBoundedThumbnail(grid, snapshot, size, grid.width, grid.height);
+            gridPages.set(file, { snapshot, reusable });
+        }
+        const pages = [];
+        for (const file of ordered) {
+            const frame = frames.get(file);
+            const gridPage = gridPages.get(file);
+            if (frame || gridPage?.reusable) {
+                pages.push(frame || gridPage.snapshot);
+                continue;
+            }
+            try {
+                const page = await stageThumbnail(file, size, 2);
+                owned.push(page);
+                pages.push(page);
+            } catch (_) {
+                if (!gridPage) return null;
+                pages.push(gridPage.snapshot);
+            }
+        }
+        const pageSizes = pages.map(page => {
+            const width = thumbnailTargetWidth(size, page.width, page.height);
+            return { width, height: Math.max(1, Math.min(size * 4, Math.round(page.height * width / page.width))) };
+        });
+        output.width = pageSizes.reduce((sum, page) => sum + page.width, 0);
+        output.height = Math.max(...pageSizes.map(page => page.height)) || (isLowEndHardware ? 150 : 300);
+        const ctx = output.getContext('2d', { alpha: false });
+        ctx.imageSmoothingQuality = 'high';
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, output.width, output.height);
+        let x = 0;
+        for (const [index, page] of pages.entries()) {
+            const { width, height } = pageSizes[index];
+            ctx.drawImage(page, x, (output.height - height) / 2, width, height);
+            x += width;
+        }
+        const encoded = output.toDataURL('image/jpeg', 0.8);
+        return encoded.startsWith('data:image/jpeg;base64,') ? encoded : null;
+    } catch (_) {
+        return null;
     } finally {
-        if (bmp && bmp.close) bmp.close();
-        if (bmpL && bmpL.close) bmpL.close();
-        if (bmpR && bmpR.close) bmpR.close();
-        canvas.width = 0; canvas.height = 0;
+        output.width = output.height = 0;
+        for (const page of owned) page.width = page.height = 0;
     }
 }
+
+function bookmarkRemoteIdentity(group) {
+    if (!group.length || !group.every(file => file?.isJellyfin && file.id &&
+        file.serverUrl === jellyfinConfig.serverUrl && file.accessToken === jellyfinConfig.accessToken)) return null;
+    return { serverUrl: jellyfinConfig.serverUrl, userId: jellyfinConfig.userId, ids: group.map(file => file.id) };
+}
+
+async function refreshRestoredBookmarkThumbnail(bk, group, verifiedLocal, generation) {
+    if (bk.thumbnailQuality === 'high' || !group.length || bookmarkRefreshes.has(bk.id)) return;
+    const savedSource = bk.state.thumbnailSource;
+    const currentSource = bookmarkRemoteIdentity(group);
+    const sameRemote = savedSource?.serverUrl && savedSource.serverUrl === currentSource?.serverUrl &&
+        savedSource.userId === currentSource.userId && Array.isArray(savedSource.ids) && savedSource.ids.length === currentSource.ids.length &&
+        savedSource.ids.every((id, index) => id === currentSource.ids[index]);
+    if (!verifiedLocal && !sameRemote) return;
+    bookmarkRefreshes.add(bk.id);
+    try {
+        const thumbnail = await captureThumbnail(group, bk.state.readDir);
+        if (!thumbnail || generation !== directoryScanGeneration || !bookmarks.includes(bk)) return;
+        if (sameRemote && !bookmarkRemoteIdentity(group)) return;
+        if (await updateStoredBookmark(bk.id, { thumbnail, thumbnailQuality: 'high' }) && bookmarks.includes(bk)) {
+            Object.assign(bk, { thumbnail, thumbnailQuality: 'high' });
+            renderBookmarks();
+        }
+    } catch (error) {
+        console.error(error);
+    } finally {
+        bookmarkRefreshes.delete(bk.id);
+    }
+}
+
+const bookmarkRefreshes = new Set();
+
 
 async function renderRecents() {
     dom.recentsList.innerHTML = '';
@@ -2217,19 +2550,20 @@ async function restoreBookmark(id) {
 
     bk.lastAccessed = Date.now();
     try {
-        await saveBookmarkToDB(bk);
+        await updateStoredBookmark(id, { lastAccessed: bk.lastAccessed });
     } catch (err) { console.error(err); }
 
-    if (isRemoteBookmark && restoreGeneration !== directoryScanGeneration) return;
+    if (!bookmarks.includes(bk) || restoreGeneration !== directoryScanGeneration) return;
     renderBookmarks();
     dom.bookmarksList.scrollTo({ top: 0, behavior: 'smooth' });
 
     dom.bookmarksList.style.pointerEvents = 'none';
     await new Promise(resolve => setTimeout(resolve, 350));
     dom.bookmarksList.style.pointerEvents = 'auto';
-    if (isRemoteBookmark && restoreGeneration !== directoryScanGeneration) return;
+    if (!bookmarks.includes(bk) || restoreGeneration !== directoryScanGeneration) return;
 
     let restoredFiles = [];
+    let verifiedLocal = false;
     const currentFolder = dirStack[dirStack.length - 1];
     const sameSource = isRemoteBookmark ?
         currentFolder?.isJellyfin && currentFolder.id === bookmarkTarget.id &&
@@ -2237,7 +2571,13 @@ async function restoreBookmark(id) {
             file.serverUrl === jellyfinConfig.serverUrl && file.accessToken === jellyfinConfig.accessToken) :
         !currentFolder?.isJellyfin;
 
-    if (currentTitle === bk.title && sameSource) {
+    if (!isRemoteBookmark && currentFolder?.handle && bookmarkTarget?.handle) {
+        try {
+            verifiedLocal = await currentFolder.handle.isSameEntry(bookmarkTarget.handle);
+        } catch (_) { }
+    }
+
+    if (currentTitle === bk.title && sameSource && (!bookmarkTarget?.handle || verifiedLocal)) {
         const nameMap = new Map();
         files.forEach(f => nameMap.set(f.name, f));
 
@@ -2349,6 +2689,7 @@ async function restoreBookmark(id) {
                         autoRestored = true;
                         currentFolders = folderList;
                         dirStack = bk.state.dirStack;
+                        verifiedLocal = true;
                     }
                 }
             } catch (error) {
@@ -2434,6 +2775,7 @@ async function restoreBookmark(id) {
         }
     }
 
+    if (!bookmarks.includes(bk) || restoreGeneration !== directoryScanGeneration) return;
     if (restoredFiles.length === 0) {
         pendingBookmarkRestoreId = null;
         switchToIdle();
@@ -2443,6 +2785,7 @@ async function restoreBookmark(id) {
     pendingBookmarkRestoreId = null;
     destroyAllHls();
 
+    clearThumbnailPreviews();
     clearMediaCaches();
 
     resetLightweightPreloadState();
@@ -2486,55 +2829,84 @@ async function restoreBookmark(id) {
     closeAllPanels();
     if (files.length > 0) dom.idleScreen.style.display = 'none';
     switchToViewer();
+    const sameSequence = bk.state.currentFileName === files[currentIndex]?.name &&
+        bk.state.fileNames.length === files.length &&
+        bk.state.fileNames.every((name, index) => name === files[index]?.name);
+    if (sameSequence && restoreGeneration === directoryScanGeneration && bookmarks.includes(bk)) {
+        const group = getSpreadGroup(currentIndex).map(index => files[index]);
+        void refreshRestoredBookmarkThumbnail(bk, group, verifiedLocal, restoreGeneration);
+    }
 }
 
+let pendingBookmarkAdd = null;
+let clearingBookmarks = false;
+
 dom.btnAddBookmark.addEventListener('click', async () => {
-    if (files.length === 0 || viewMode !== 'VIEWER') return;
+    if (files.length === 0 || viewMode !== 'VIEWER' || pendingBookmarkAdd || clearingBookmarks) return;
+
+    const group = getSpreadGroup(currentIndex).map(index => files[index]);
+    const state = {
+        fileNames: files.map(file => file.name),
+        currentIndex,
+        currentFileName: files[currentIndex]?.name || null,
+        layoutMode: getCurrentLayoutMode(),
+        readDir,
+        fitMode,
+        firstPageCover,
+        title: currentTitle,
+        dirStack: dirStack.map(({ handle, name, isJellyfin, id }) => ({ handle, name, isJellyfin, id })),
+        thumbnailSource: bookmarkRemoteIdentity(group),
+    };
+    let id = Date.now();
+    while (bookmarks.some(bk => bk.id === id)) id++;
+    const bk = { id, title: state.title, state, thumbnail: null, lastAccessed: id };
+    const frameForFile = file => Array.from(dom.viewerContent.querySelectorAll('video.shoga-main-media:not(.crossfade-clone)'))
+        .find(video => video._shogaReadyVideoFile === file && files[Number(video.dataset.fileIndex)] === file);
+
     dom.btnAddBookmark.style.opacity = '0.5';
     dom.btnAddBookmark.textContent = '...';
-
-    const tb = await captureThumbnail();
-    const bk = {
-        id: Date.now(),
-        title: currentTitle,
-        thumbnail: tb,
-        state: {
-            fileNames: files.map(f => f.name),
-            currentIndex: currentIndex,
-            currentFileName: files[currentIndex] ? files[currentIndex].name : null,
-            layoutMode: getCurrentLayoutMode(),
-            readDir: readDir,
-            fitMode: fitMode,
-            firstPageCover: firstPageCover,
-            title: currentTitle,
-            dirStack: dirStack.map(item => ({ handle: item.handle, name: item.name, isJellyfin: item.isJellyfin, id: item.id }))
-        },
-        lastAccessed: Date.now()
-    };
-
-    try {
+    pendingBookmarkAdd = (async () => {
+        const thumbnail = await captureThumbnail(group, state.readDir, frameForFile);
+        if (clearingBookmarks) return;
+        if (thumbnail && (!state.thumbnailSource || bookmarkRemoteIdentity(group))) {
+            bk.thumbnail = thumbnail;
+            bk.thumbnailQuality = 'high';
+        }
         await saveBookmarkToDB(bk);
         bookmarks.push(bk);
         renderBookmarks();
-    } catch (e) {
-        console.error(e);
+    })();
+    try {
+        await pendingBookmarkAdd;
+    } catch (error) {
+        console.error(error);
+        void showAlertModal('BOOKMARK', 'The bookmark could not be saved. Try adding it again.');
+    } finally {
+        pendingBookmarkAdd = null;
+        dom.btnAddBookmark.style.opacity = '1';
+        dom.btnAddBookmark.textContent = '+ ADD';
     }
-
-    dom.btnAddBookmark.style.opacity = '1';
-    dom.btnAddBookmark.textContent = '+ ADD';
 });
 
 dom.btnClearBookmarks.addEventListener('click', async () => {
     const confirmed = await showConfirmModal('DELETE ALL BOOKMARKS', 'Are you sure you want to permanently clear all items?');
-    if (!confirmed) return;
-
-    for (const bk of bookmarks) {
-        try {
-            await deleteBookmarkFromDB(bk.id);
-        } catch (e) { console.error(e); }
+    if (!confirmed || clearingBookmarks) return;
+    clearingBookmarks = true;
+    try {
+        await pendingBookmarkAdd?.catch(() => {});
+        const removed = bookmarks.splice(0);
+        for (const bk of removed) {
+            try {
+                await deleteBookmarkFromDB(bk.id);
+            } catch (error) {
+                bookmarks.push(bk);
+                console.error(error);
+            }
+        }
+        renderBookmarks();
+    } finally {
+        clearingBookmarks = false;
     }
-    bookmarks = [];
-    renderBookmarks();
 });
 
 function destroyAllHls() {
@@ -2717,6 +3089,7 @@ dom.btnHome.addEventListener('click', () => {
     dirStack = [];
     currentIndex = 0;
 
+    clearThumbnailPreviews();
     clearMediaCaches();
 
     resetLightweightPreloadState();
@@ -3403,7 +3776,7 @@ async function jellyfinImageBlob(file, maxWidth, signal, options = {}) {
     }
 }
 
-async function fetchJellyfinImageBlob(file, maxWidth, signal, { thumbnail = false, reduced = false, original = false, maxHeight = null, quality = null, timeoutMs = null, priority = 'auto' } = {}) {
+async function fetchJellyfinImageBlob(file, maxWidth, signal, { thumbnail = false, reduced = false, original = false, maxHeight = null, quality = null, timeoutMs = null, priority = 'auto', thumbnailFormat = 'Jpg' } = {}) {
     const deadline = createJellyfinRequestDeadline(signal, timeoutMs || (thumbnail ? 9000 : 30000));
     const started = Date.now();
     const lowMemory = typeof isLowEndHardware !== 'undefined' && isLowEndHardware;
@@ -3412,7 +3785,7 @@ async function fetchJellyfinImageBlob(file, maxWidth, signal, { thumbnail = fals
         jellyfinImageUrl(file, maxWidth) +
         (maxHeight || thumbnail || reduced ? '&maxHeight=' + (maxHeight || maxWidth * 4) : '') +
         (quality !== null || thumbnail ? '&quality=' + (quality ?? 50) : '') +
-        (thumbnail ? '&format=Jpg' : '');
+        (thumbnail && thumbnailFormat ? '&format=' + thumbnailFormat : '');
     try {
         return await deadline.race(async () => {
         const response = await fetch(url, {
@@ -3649,6 +4022,7 @@ async function logoutJellyfin() {
     jellyfinLogoutPending = true;
     setJellyfinAutoLogin(false);
     dom.btnJfCancel.click();
+    clearThumbnailPreviews();
     jellyfinConfig = { serverUrl: '', accessToken: '', userId: '' };
     try { localStorage.removeItem('shoga-jf-token'); } catch (_) { }
     ++currentRenderToken;
@@ -3909,6 +4283,7 @@ async function loadJellyfinFolder(parentId = null, folderName = 'Jellyfin', grid
         });
 
         if (viewMode === 'VIEWER') cancelViewerInteraction();
+        clearThumbnailPreviews();
         clearMediaCaches();
         currentFolders = newFolders;
         files = newFiles.sort(fileSortFn);
@@ -5354,6 +5729,17 @@ function adaptivePngMayAnimate(bytes) {
 async function getAdaptiveLocalDimensions(file) {
     if (file._shogaAdaptiveNativeWidth && file._shogaAdaptiveNativeHeight) return true;
     if (file._shogaAdaptiveDimensionsChecked) return false;
+    if (file._shogaAdaptiveDimensionsPending) return file._shogaAdaptiveDimensionsPending;
+    file._shogaAdaptiveDimensionsPending = readAdaptiveLocalDimensions(file);
+    try {
+        return await file._shogaAdaptiveDimensionsPending;
+    } finally {
+        file._shogaAdaptiveDimensionsChecked = true;
+        delete file._shogaAdaptiveDimensionsPending;
+    }
+}
+
+async function readAdaptiveLocalDimensions(file) {
     try {
         const bytes = new Uint8Array(await file.slice(0, 65536).arrayBuffer());
         const info = jellyfinOriginalImageInfo(bytes);
@@ -5366,8 +5752,6 @@ async function getAdaptiveLocalDimensions(file) {
         return true;
     } catch (_) {
         return false;
-    } finally {
-        file._shogaAdaptiveDimensionsChecked = true;
     }
 }
 
@@ -5715,8 +6099,8 @@ async function fetchViewerJellyfinImage(img, sourceFile, isCurrentLoad, fallback
     }
 }
 
-async function recoverViewerImage(img, fileIndex, sourceFile, isCurrentLoad) {
-    if (!isCurrentLoad() || !img.complete || img.naturalWidth > 0 || img._shogaRecovering ||
+async function recoverViewerImage(img, fileIndex, sourceFile, isCurrentLoad, decodeFailed = false) {
+    if (!isCurrentLoad() || !img.complete || (!decodeFailed && img.naturalWidth > 0) || img._shogaRecovering ||
         (img.getAttribute && !img.getAttribute('src'))) return;
     img._shogaLoadReady = false;
     img._shogaRecovering = true;
@@ -6385,6 +6769,7 @@ function processFileList(fileList, title, gridScrollTop = 0, showEmptyDirectory 
     if (viewMode === 'VIEWER') cancelViewerInteraction();
     cancelUpscalePreloading();
     destroyAllHls();
+    clearThumbnailPreviews();
     clearMediaCaches();
 
     resetLightweightPreloadState();
@@ -6529,7 +6914,10 @@ function switchToGrid(initialScrollTop = null) {
         }
         updateGridNavigation();
         if (dirStack.at(-1)?.isJellyfin || files[currentIndex]?.isJellyfin) resumeRemoteThumbnailTransfers();
-        else void gridThumbnailScheduler.pump();
+        else {
+            void gridThumbnailScheduler.pump();
+            scheduleMediumGridThumbnail();
+        }
         return;
     }
 
@@ -6763,9 +7151,12 @@ function switchToGrid(initialScrollTop = null) {
         item.appendChild(canvas);
         item.appendChild(badge);
         fileFragment.appendChild(item);
-        if (canvas._thumbnailReady !== true) thumbnailsToObserve.push(canvas);
+        thumbnailsToObserve.push(canvas);
     }
     dom.gridArea.appendChild(fileFragment);
+    for (const canvas of upgradedGridThumbnails) {
+        if (!isCurrentGridThumbnail(canvas, canvas.fileData)) discardOffscreenGridThumbnail(canvas);
+    }
     filterSearchNodes(dom.gridArea, '.folder-item', folderFilterText);
     filterSearchNodes(dom.gridArea, '.grid-item', fileFilterText);
     updateGridTileMetrics();
@@ -7189,7 +7580,7 @@ function showImageRetryButton(img, fileIndex, label = 'IMAGE LOAD FAILED — TAP
     if (!img?.isConnected || !img.parentNode) return;
     const sourceFile = files[fileIndex];
     const preview = img._placeholder;
-    const keepPreview = preview && matchingViewerPlaceholder(preview, fileIndex, sourceFile) && preview.parentElement === img.parentElement;
+    const keepPreview = preview?._shogaPixels && matchingViewerPlaceholder(preview, fileIndex, sourceFile) && preview.parentElement === img.parentElement;
     if (keepPreview) {
         cancelViewerPlaceholderRequest(img);
         delete img._placeholder;
@@ -7232,10 +7623,80 @@ function showImageRetryButton(img, fileIndex, label = 'IMAGE LOAD FAILED — TAP
 }
 
 
-function getGridPlaceholderSrc(index, file) {
-    const canvas = document.querySelector(`.grid-item[data-index="${index}"] canvas.loaded`);
-    if (!canvas || canvas.fileData !== file || canvas._thumbnailReady !== true) return null;
-    try { return canvas.toDataURL('image/jpeg', 0.42); } catch (_) { return null; }
+const viewerPreviewMemory = new Map();
+let viewerGridPreviews = new WeakMap();
+
+function getGridPlaceholderCanvas(index, file) {
+    const remembered = viewerGridPreviews.get(file)?.deref();
+    if (remembered?.fileData === file && remembered._thumbnailReady === true) return remembered;
+    const canvas = dom.gridArea.querySelector(`.grid-item[data-index="${index}"] canvas.loaded`);
+    return canvas?.fileData === file && canvas._thumbnailReady === true ? canvas : null;
+}
+
+function forgetViewerPreviewPixels(file) {
+    const previous = viewerPreviewMemory.get(file);
+    if (!previous) return;
+    viewerPreviewMemory.delete(file);
+    previous.canvas.width = previous.canvas.height = 0;
+}
+
+function clearThumbnailPreviews() {
+    cancelMediumGridThumbnail();
+    upgradedGridThumbnails.clear();
+    for (const file of viewerPreviewMemory.keys()) forgetViewerPreviewPixels(file);
+    viewerGridPreviews = new WeakMap();
+}
+
+function rememberGridPreview(canvas, upgraded = false) {
+    const file = canvas.fileData;
+    if (!file) return;
+    if (typeof WeakRef === 'function') viewerGridPreviews.set(file, new WeakRef(canvas));
+    if (upgraded || viewerPreviewMemory.has(file)) {
+        replaceViewerPreviewPixels(file, canvas, canvas._shogaPixelRevision);
+        refreshViewerGridPlaceholder(canvas);
+    }
+}
+
+function copyViewerPreview(source) {
+    const size = isLowEndHardware ? 160 : 320;
+    const scale = Math.min(1, size / Math.max(source.width, source.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(source.width * scale));
+    canvas.height = Math.max(1, Math.round(source.height * scale));
+    try {
+        const context = canvas.getContext('2d', { alpha: true });
+        if (!context) throw new Error('Preview context unavailable.');
+        context.imageSmoothingQuality = 'high';
+        context.drawImage(source, 0, 0, canvas.width, canvas.height);
+        return canvas;
+    } catch (_) {
+        canvas.width = canvas.height = 0;
+        return null;
+    }
+}
+
+function replaceViewerPreviewPixels(file, source, gridRevision) {
+    const canvas = copyViewerPreview(source);
+    forgetViewerPreviewPixels(file);
+    if (!canvas) return null;
+    const entry = { canvas, revision: {}, gridRevision };
+    viewerPreviewMemory.set(file, entry);
+    if (viewerPreviewMemory.size > (isLowEndHardware ? 8 : 20)) {
+        forgetViewerPreviewPixels(viewerPreviewMemory.keys().next().value);
+    }
+    return entry;
+}
+
+function getViewerPreviewPixels(index, file, source) {
+    const cached = viewerPreviewMemory.get(file);
+    const grid = getGridPlaceholderCanvas(index, file);
+    if (cached && (!grid || cached.gridRevision === grid._shogaPixelRevision)) {
+        viewerPreviewMemory.delete(file);
+        viewerPreviewMemory.set(file, cached);
+        return cached;
+    }
+    if (!grid && !source) return null;
+    return replaceViewerPreviewPixels(file, grid || source, grid?._shogaPixelRevision);
 }
 
 function viewerPreviewMediaReady(media) {
@@ -7291,86 +7752,108 @@ function ensureViewerPlaceholder(slot, index, file, sideClass = '', media = null
     }
     let preview = Array.from(slot.children).find(node => matchingViewerPlaceholder(node, index, file));
     if (!preview) {
-        const src = source || getGridPlaceholderSrc(index, file);
-        if (!src) return null;
-        preview = document.createElement('img');
+        preview = document.createElement('div');
         preview.dataset.fileIndex = String(index);
         preview._shogaSourceFile = file;
-        preview.alt = '';
         preview.setAttribute('aria-hidden', 'true');
-        preview.src = src;
         slot.appendChild(preview);
     }
     preview.className = 'shoga-placeholder' + (sideClass ? ' ' + sideClass : '');
     preview._shogaFadeGeneration = (preview._shogaFadeGeneration || 0) + 1;
     preview.style.opacity = '';
+    const width = file.nw || file._shogaAdaptiveNativeWidth;
+    const height = file.nh || file._shogaAdaptiveNativeHeight;
+    if (width > 0 && height > 0) {
+        preview.style.setProperty('--preview-width', width + 'px');
+        preview.style.setProperty('--preview-height', height + 'px');
+    }
+    const entry = getViewerPreviewPixels(index, file, source);
+    if (entry && preview._shogaPixels !== entry.revision) {
+        const canvas = copyViewerPreview(entry.canvas);
+        if (canvas) {
+            preview.replaceChildren(canvas);
+            preview._shogaPixels = entry.revision;
+        }
+    }
+    preview.classList.toggle('shoga-placeholder-ready', !!preview._shogaPixels);
+    preview.classList.toggle('shoga-placeholder-loading', !preview._shogaPixels);
+    if (!preview._shogaPixels) preview.textContent = 'Loading page…';
     if (media) {
         if (preview._shogaOwner && preview._shogaOwner !== media && preview._shogaOwner._placeholder === preview) {
             delete preview._shogaOwner._placeholder;
         }
         preview._shogaOwner = media;
         media._placeholder = preview;
-        cancelViewerPlaceholderRequest(media);
+        if (preview._shogaPixels) cancelViewerPlaceholderRequest(media);
     }
     return preview;
 }
 
 function scheduleViewerPlaceholderRequest(slot, index, file, sideClass, media) {
-    if (slot !== dom.viewerContent || !file || file.isBroken || viewerPreviewMediaReady(media) ||
-        media._shogaPreviewRequest || media._placeholder) return;
-    if (!file.isJellyfin && (isLowEndHardware || isVideoFileLike(file))) return;
+    const size = file.isJellyfin && slot === dom.viewerContent ? viewerPreviewSize(file) : 0;
+    if (!size) return;
+    const pending = media._shogaPreviewRequest;
+    if (pending?.file === file && pending.index === index) {
+        pending.sideClass = sideClass;
+        return;
+    }
+    if (pending) cancelViewerPlaceholderRequest(media);
     const controller = new AbortController();
-    const request = { controller, timer: null, ready: null, finish: null };
+    const request = { controller, file, index, sideClass, timer: null, ready: null, finish: null };
     request.ready = new Promise(resolve => { request.finish = resolve; });
-    const adaptiveSize = file.isJellyfin ? viewerPreviewSize(file) : 0;
     media._shogaPreviewRequest = request;
     const isCurrent = () => media._shogaPreviewRequest === request && !controller.signal.aborted &&
-        viewMode === 'VIEWER' && media.isConnected && dom.viewerContent.contains(media) &&
+        viewMode === 'VIEWER' && media.isConnected && media.parentElement === slot &&
         files[index] === file && media.dataset.fileIndex === String(index) && !viewerPreviewMediaReady(media);
     request.timer = setTimeout(async () => {
-        let bitmap = null;
         try {
-            if (!isCurrent() || ensureViewerPlaceholder(slot, index, file, sideClass, media)) return;
+            if (!isCurrent() || ensureViewerPlaceholder(slot, index, file, request.sideClass, media)?._shogaPixels) return;
             const queue = scheduleViewerPlaceholderRequest.queue ||= createJellyfinViewerRequestPool(() => 1, () => 0);
             await queue(media, controller.signal, async () => {
-                if (!isCurrent() || ensureViewerPlaceholder(slot, index, file, sideClass, media)) return;
-                const size = adaptiveSize || (isLowEndHardware ? 240 : 360);
-                let source = file;
-                if (file.isJellyfin) {
-                    source = await fetchJellyfinImageBlob(file, size, controller.signal, {
-                        thumbnail: true, reduced: true, maxHeight: size, quality: 42, timeoutMs: 4000, priority: 'high'
-                    });
-                } else if (!await canParallelizeThumbnail(file, navigator.deviceMemory || 2)) {
-                    return;
-                }
+                if (!isCurrent() || ensureViewerPlaceholder(slot, index, file, request.sideClass, media)?._shogaPixels) return;
+                const blob = await fetchJellyfinImageBlob(file, size, controller.signal, {
+                    thumbnail: true, reduced: true, maxHeight: size, quality: 42, timeoutMs: 4000, priority: 'high'
+                });
                 if (!isCurrent()) return;
-                bitmap = await decodeThumbnailBitmap(source, file.isJellyfin ? undefined :
-                    { resizeWidth: size, resizeQuality: 'low' }, controller.signal);
-                if (!isCurrent()) return;
-                const canvas = document.createElement('canvas');
+                const bitmap = await decodeThumbnailBitmap(blob, undefined, controller.signal);
                 try {
-                    const scale = Math.min(1, size / Math.max(bitmap.width, bitmap.height));
-                    canvas.width = Math.max(1, Math.floor(bitmap.width * scale));
-                    canvas.height = Math.max(1, Math.floor(bitmap.height * scale));
-                    getCanvas2DContext(canvas).drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-                    if (isCurrent()) ensureViewerPlaceholder(slot, index, file, sideClass, media, canvas.toDataURL('image/jpeg', 0.48));
+                    if (isCurrent()) ensureViewerPlaceholder(slot, index, file, request.sideClass, media, bitmap);
                 } finally {
-                    canvas.width = canvas.height = 0;
+                    bitmap?.close?.();
                 }
             });
         } catch (_) {
         } finally {
-            bitmap?.close?.();
             request.finish();
             if (media._shogaPreviewRequest === request) delete media._shogaPreviewRequest;
         }
-    }, adaptiveSize ? 0 : 240);
+    }, 0);
 }
 
 function attachViewerPlaceholder(slot, index, file, sideClass, media) {
-    if (!ensureViewerPlaceholder(slot, index, file, sideClass, media)) {
-        scheduleViewerPlaceholderRequest(slot, index, file, sideClass, media);
+    const preview = ensureViewerPlaceholder(slot, index, file, sideClass, media);
+    if (preview && !preview._shogaPixels) scheduleViewerPlaceholderRequest(slot, index, file, sideClass, media);
+}
+
+async function revealViewerImage(img, fileIndex, sourceFile, isCurrentLoad) {
+    const src = img.src;
+    const isCurrent = () => isCurrentLoad() && img.src === src;
+    try {
+        if (typeof img.decode === 'function') await img.decode();
+    } catch (_) {
+        if (isCurrent() && !img._shogaLoadReady) await recoverViewerImage(img, fileIndex, sourceFile, isCurrentLoad, true);
+        return false;
     }
+    const isDecoded = () => isCurrent() && img.complete && img.naturalWidth > 0;
+    if (!isDecoded()) return false;
+    syncLoadedImageOriginalDimensions(img, sourceFile);
+    img.style.transition = 'none';
+    img.style.opacity = '1';
+    if (img._placeholder) {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        if (!isDecoded()) return false;
+    }
+    return true;
 }
 
 function refreshViewerGridPlaceholder(canvas) {
@@ -7471,7 +7954,10 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                 mediaEl.muted = true;
 
                 mediaEl.onloadeddata = function () {
-                    if (this.isConnected && files[idx] === sourceVideoFile && this.readyState >= 2) releaseViewerPlaceholder(this);
+                    if (this.isConnected && files[idx] === sourceVideoFile && this.readyState >= 2) {
+                        this._shogaReadyVideoFile = sourceVideoFile;
+                        releaseViewerPlaceholder(this);
+                    }
                 };
 
                 networkTasks.push({
@@ -7599,19 +8085,14 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                         }
 
                         img.onload = async function () {
-                            const loadedSrc = this.src;
-                            try { await this.decode(); } catch (_) {}
-                            if (!isCurrentLoad() || this.src !== loadedSrc || !this.complete || !this.naturalWidth) {
+                            if (!await revealViewerImage(this, idx, sourceFile, isCurrentLoad)) {
                                 imgResolve();
                                 return;
                             }
-                            syncLoadedImageOriginalDimensions(this, files[idx]);
                             rememberAdaptiveViewerDimensions(this, sourceFile);
                             this._shogaRetryCount = 0;
                             this._shogaLoadReady = true;
                             delete this.dataset.loadFailed;
-                            if (this._placeholder) this.style.transition = 'none';
-                            this.style.opacity = '1';
                             if (sourceFile.isJellyfin && dom.viewerContent.contains(this)) populateAdjacentViewerSlots(currentRenderToken);
                             releaseViewerPlaceholder(this);
                             if (dom.viewerContent.contains(this) && this._shogaAdaptiveResolution) scheduleAdaptiveViewerUpgrade();
@@ -7732,14 +8213,19 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
 
                 const isVideo = files[idx] && isVideoFileLike(files[idx]);
 
+                cancelViewerPlaceholderRequest(mediaEl);
                 attachViewerPlaceholder(slot, idx, files[idx], expectedClass, mediaEl);
 
                 if (isVideo) {
                     let vidResolve;
                     loadPromises.push(new Promise(r => vidResolve = r));
 
+                    delete mediaEl._shogaReadyVideoFile;
                     mediaEl.onloadeddata = function () {
-                        if (this.isConnected && files[idx] === sourceVideoFile && this.readyState >= 2) releaseViewerPlaceholder(this);
+                        if (this.isConnected && files[idx] === sourceVideoFile && this.readyState >= 2) {
+                            this._shogaReadyVideoFile = sourceVideoFile;
+                            releaseViewerPlaceholder(this);
+                        }
                     };
 
                     networkTasks.push({
@@ -7870,19 +8356,14 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                             }
 
                             img.onload = async function () {
-                                const loadedSrc = this.src;
-                                try { await this.decode(); } catch (_) {}
-                                if (!isCurrentLoad() || this.src !== loadedSrc || !this.complete || !this.naturalWidth) {
+                                if (!await revealViewerImage(this, idx, sourceFile, isCurrentLoad)) {
                                     imgResolve();
                                     return;
                                 }
-                                syncLoadedImageOriginalDimensions(this, files[idx]);
                                 rememberAdaptiveViewerDimensions(this, sourceFile);
                                 this._shogaRetryCount = 0;
                                 this._shogaLoadReady = true;
                                 delete this.dataset.loadFailed;
-                                if (this._placeholder) this.style.transition = 'none';
-                                this.style.opacity = '1';
                                 if (sourceFile.isJellyfin && dom.viewerContent.contains(this)) populateAdjacentViewerSlots(currentRenderToken);
                                 releaseViewerPlaceholder(this);
                                 if (dom.viewerContent.contains(this) && this._shogaAdaptiveResolution) scheduleAdaptiveViewerUpgrade();
