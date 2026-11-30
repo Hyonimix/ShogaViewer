@@ -1605,7 +1605,7 @@ function createGridThumbnailScheduler(options) {
 
 function reportThumbnailError(file, canvas, error) {
     console.warn('[Grid thumbnail]', file?.name, error?.message || error);
-    if (!isCurrentGridThumbnail(canvas, file)) return;
+    if (!isCurrentGridThumbnail(canvas, file) || canvas._thumbnailReady) return;
     try {
         paintThumbnailFallback(canvas, isLowEndHardware ? 150 : 300);
     } catch (_) { }
@@ -1847,9 +1847,17 @@ async function stageThumbnail(file, size, tier, signal, videoFrame = null) {
         } else {
             const dimensions = await boundedLocalPreviewSize(file);
             if (!dimensions || signal?.aborted) throw new Error('Local preview source unavailable.');
-            const native = !localPreviewOptions(size, dimensions, 'high');
-            bitmap = await decodeThumbnailBitmap(file, localPreviewOptions(size, dimensions, tier === 1 ? 'medium' : 'high'), signal);
-            if (native) nativeGridThumbnails.add(canvas);
+            const options = localPreviewOptions(size, dimensions, tier === 1 ? 'medium' : 'high');
+            try {
+                bitmap = await decodeThumbnailBitmap(file, options, signal);
+            } catch (error) {
+                if (signal?.aborted) throw error;
+                await withLocalImageThumbnailFrame(file, signal, img => {
+                    if (signal?.aborted) throw error;
+                    drawBoundedThumbnail(img, canvas, size, img.naturalWidth, img.naturalHeight);
+                });
+            }
+            if (!options) nativeGridThumbnails.add(canvas);
         }
         if (signal?.aborted) throw new Error('Preview canceled.');
         if (bitmap) drawBoundedThumbnail(bitmap, canvas, size, bitmap.width, bitmap.height);
@@ -2094,55 +2102,110 @@ function drawBoundedThumbnail(source, canvas, size, width, height) {
 
 function withLocalThumbnailFrame(file, signal, draw) {
     return new Promise((resolve, reject) => {
-        if (signal?.aborted) { reject(new Error('Video preview canceled.')); return; }
+        if (signal?.aborted) {
+            reject(Object.assign(new Error('Video preview canceled.'), { name: 'AbortError' }));
+            return;
+        }
         const video = document.createElement('video');
         const sourceUrl = URL.createObjectURL(file);
+        const started = Date.now();
         let completed = false;
-        let seeking = false;
-        const cancel = () => finish(new Error('Video preview canceled.'));
-        const timeout = setTimeout(cancel, 7000);
+        let playAttempted = false;
+        let lastError = null;
+        let timeout, retryTimer;
+        const cancel = () => finish(Object.assign(new Error('Video preview canceled.'), { name: 'AbortError' }));
 
         function finish(error) {
             if (completed) return;
             completed = true;
             clearTimeout(timeout);
+            clearTimeout(retryTimer);
             signal?.removeEventListener('abort', cancel);
-            video.onloadedmetadata = video.onloadeddata = video.onseeked = video.onerror = null;
-            video.pause();
-            video.removeAttribute('src');
-            video.load();
+            video.onloadedmetadata = video.onloadeddata = video.oncanplay = video.onseeked =
+                video.ontimeupdate = video.onplaying = video.onerror = null;
+            try { video.pause(); } catch (_) {}
+            try { video.removeAttribute('src'); video.load(); } catch (_) {}
             URL.revokeObjectURL(sourceUrl);
             if (error) reject(error);
             else resolve();
         }
 
         function drawFrame() {
-            if (completed || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+            if (completed || video.seeking || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return false;
             try {
                 draw(video);
                 finish();
+                return true;
             } catch (error) {
-                finish(error);
+                lastError = error;
+                return false;
             }
         }
 
+        function poll() {
+            if (completed || drawFrame()) return;
+            if (!playAttempted && video.readyState >= 1 && Date.now() - started >= 750) {
+                playAttempted = true;
+                try { Promise.resolve(video.play()).catch(() => {}); } catch (_) {}
+                if (completed || drawFrame()) return;
+            }
+            retryTimer = setTimeout(poll, 120);
+        }
+
+        timeout = setTimeout(() => finish(lastError || new Error('Video preview timed out.')), 7000);
         signal?.addEventListener('abort', cancel, { once: true });
+        if (signal?.aborted) { cancel(); return; }
         video.muted = true;
         video.playsInline = true;
         video.preload = 'auto';
-        video.onloadedmetadata = () => {
-            if (Number.isFinite(video.duration) && video.duration > 2) {
-                try {
-                    video.currentTime = Math.min(1, video.duration / 2);
-                    seeking = video.seeking;
-                } catch (_) { }
-            }
-        };
-        video.onloadeddata = () => { if (!seeking) drawFrame(); };
-        video.onseeked = () => { seeking = false; drawFrame(); };
+        video.onloadedmetadata = video.onloadeddata = video.oncanplay =
+            video.onseeked = video.ontimeupdate = video.onplaying = drawFrame;
         video.onerror = () => finish(new Error('Video preview unavailable.'));
-        video.src = sourceUrl;
-        video.load();
+        try {
+            video.src = sourceUrl;
+            video.load();
+            if (!completed && !drawFrame()) retryTimer = setTimeout(poll, 120);
+        } catch (error) {
+            finish(error);
+        }
+    });
+}
+
+function withLocalImageThumbnailFrame(file, signal, draw) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            reject(Object.assign(new Error('Image preview canceled.'), { name: 'AbortError' }));
+            return;
+        }
+        const img = new Image();
+        const sourceUrl = URL.createObjectURL(file);
+        let completed = false;
+        let timeout;
+        const cancel = () => finish(Object.assign(new Error('Image preview canceled.'), { name: 'AbortError' }));
+        function finish(error) {
+            if (completed) return;
+            completed = true;
+            clearTimeout(timeout);
+            signal?.removeEventListener('abort', cancel);
+            img.onload = img.onerror = null;
+            try { img.removeAttribute('src'); } catch (_) {}
+            URL.revokeObjectURL(sourceUrl);
+            if (error) reject(error);
+            else resolve();
+        }
+        timeout = setTimeout(() => finish(new Error('Image preview timed out.')), 7000);
+        signal?.addEventListener('abort', cancel, { once: true });
+        if (signal?.aborted) { cancel(); return; }
+        img.onload = () => {
+            if (completed) return;
+            if (!img.naturalWidth || !img.naturalHeight) {
+                finish(new Error('Image preview unavailable.'));
+                return;
+            }
+            try { draw(img); finish(); } catch (error) { finish(error); }
+        };
+        img.onerror = () => finish(new Error('Image preview unavailable.'));
+        try { img.src = sourceUrl; } catch (error) { finish(error); }
     });
 }
 
@@ -2151,106 +2214,118 @@ async function generateHighPerfThumbnail(file, canvas, signal) {
     if (!isCurrentGridThumbnail(canvas, file)) return;
 
     if (file.isJellyfin) {
+        if (canvas._thumbnailReady) return;
         let bitmap = null;
         let success = false;
         try {
             bitmap = await loadJellyfinThumbnail(file, THUMB_SIZE, signal);
-            if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted) return;
+            if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted || canvas._thumbnailReady) return;
             const ctx = drawBoundedThumbnail(bitmap, canvas, THUMB_SIZE, bitmap.width, bitmap.height);
             if (isVideoFileLike(file)) {
                 drawVideoThumbnailPlaySymbol(ctx, canvas);
             }
             success = true;
         } catch (error) {
-            if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted) return;
+            if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted || canvas._thumbnailReady) return;
             console.warn('[Jellyfin thumbnail]', error?.name || 'Error', error?.status || '');
             paintThumbnailFallback(canvas, THUMB_SIZE);
             scheduleRemoteThumbnailRetry(file, canvas, error);
         } finally {
             bitmap?.close?.();
-            if (isCurrentGridThumbnail(canvas, file) && !signal?.aborted) markGridThumbnailLoaded(canvas, success);
+            if (isCurrentGridThumbnail(canvas, file) && !signal?.aborted && !canvas._thumbnailReady) markGridThumbnailLoaded(canvas, success);
         }
         return;
     }
 
     if (isVideoFileLike(file)) {
-        let success = false;
+        let success = canvas._thumbnailReady === true;
         try {
-            await withLocalThumbnailFrame(file, signal, video => {
-                if (!isCurrentGridThumbnail(canvas, file)) return;
-                const ctx = drawBoundedThumbnail(video, canvas, THUMB_SIZE, video.videoWidth, video.videoHeight);
-                drawVideoThumbnailPlaySymbol(ctx, canvas);
+            if (!success) await withLocalThumbnailFrame(file, signal, video => {
+                if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted) return;
+                if (!canvas._thumbnailReady) {
+                    const ctx = drawBoundedThumbnail(video, canvas, THUMB_SIZE, video.videoWidth, video.videoHeight);
+                    drawVideoThumbnailPlaySymbol(ctx, canvas);
+                }
                 success = true;
             });
         } catch (_) {
-            if (isCurrentGridThumbnail(canvas, file)) paintThumbnailFallback(canvas, THUMB_SIZE);
+            if (isCurrentGridThumbnail(canvas, file) && !signal?.aborted && !canvas._thumbnailReady) {
+                paintThumbnailFallback(canvas, THUMB_SIZE);
+            }
         } finally {
-            if (isCurrentGridThumbnail(canvas, file)) markGridThumbnailLoaded(canvas, success);
+            if (isCurrentGridThumbnail(canvas, file) && !signal?.aborted && !canvas._thumbnailReady) {
+                markGridThumbnailLoaded(canvas, success);
+            }
         }
         return;
     }
 
-    if (!isCurrentGridThumbnail(canvas, file)) return;
+    if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted) return;
     let bitmap = null;
+    let dimensions = null;
     try {
-        const dimensions = await boundedLocalPreviewSize(file);
-        if (!isCurrentGridThumbnail(canvas, file)) return;
+        dimensions = await boundedLocalPreviewSize(file);
+        if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted) return;
         const options = dimensions ? localPreviewOptions(THUMB_SIZE, dimensions, 'low') :
             { resizeWidth: THUMB_SIZE, resizeQuality: 'low' };
-        bitmap = await decodeThumbnailBitmap(file, options);
-        if (dimensions && !options && isCurrentGridThumbnail(canvas, file)) nativeGridThumbnails.add(canvas);
-        if (!isCurrentGridThumbnail(canvas, file)) return;
+        bitmap = await decodeThumbnailBitmap(file, options, signal);
+        if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted || canvas._thumbnailReady) return;
+        if (dimensions && !options) nativeGridThumbnails.add(canvas);
         drawBoundedThumbnail(bitmap, canvas, THUMB_SIZE, bitmap.width, bitmap.height);
         markGridThumbnailLoaded(canvas);
     } catch (error) {
         bitmap?.close?.();
         bitmap = null;
-        if (error?.name === 'AbortError') {
+        if (signal?.aborted || !isCurrentGridThumbnail(canvas, file) || canvas._thumbnailReady) return;
+        if (error?.name === 'AbortError' && !dimensions) {
             reportThumbnailError(file, canvas, error);
             return;
         }
-        await new Promise(resolve => {
-            if (!isCurrentGridThumbnail(canvas, file)) { resolve(); return; }
-            const img = new Image();
-            const sourceUrl = URL.createObjectURL(file);
-            let done = false;
-            const timeout = setTimeout(() => finish(false), 7000);
-            function finish(ok) {
-                if (done) return;
-                done = true;
-                clearTimeout(timeout);
-                img.onload = null;
-                img.onerror = null;
-                img.removeAttribute('src');
-                URL.revokeObjectURL(sourceUrl);
-                try {
-                    if (isCurrentGridThumbnail(canvas, file)) {
-                        if (!ok) paintThumbnailFallback(canvas, THUMB_SIZE);
-                        markGridThumbnailLoaded(canvas, ok);
-                    }
-                } catch (error) {
-                    reportThumbnailError(file, canvas, error);
-                } finally {
-                    resolve();
-                }
+        try {
+            await withLocalImageThumbnailFrame(file, signal, img => {
+                if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted || canvas._thumbnailReady) return;
+                drawBoundedThumbnail(img, canvas, THUMB_SIZE, img.naturalWidth, img.naturalHeight);
+                if (dimensions && !localPreviewOptions(THUMB_SIZE, dimensions, 'low')) nativeGridThumbnails.add(canvas);
+                markGridThumbnailLoaded(canvas, true);
+            });
+        } catch (fallbackError) {
+            if (!signal?.aborted && isCurrentGridThumbnail(canvas, file) && !canvas._thumbnailReady) {
+                reportThumbnailError(file, canvas, fallbackError);
             }
-            img.onload = () => {
-                if (!img.naturalWidth || !img.naturalHeight || !isCurrentGridThumbnail(canvas, file)) {
-                    finish(false);
-                    return;
-                }
-                try {
-                    drawBoundedThumbnail(img, canvas, THUMB_SIZE, img.naturalWidth, img.naturalHeight);
-                    finish(true);
-                } catch (drawError) {
-                    finish(false);
-                }
-            };
-            img.onerror = () => finish(false);
-            img.src = sourceUrl;
-        });
+        }
     } finally {
         bitmap?.close?.();
+    }
+}
+
+function refreshGridThumbnailFromVideo(video, file, index) {
+    if (!video?.isConnected || files[index] !== file || video.readyState < 2 ||
+        video.seeking || !video.videoWidth || !video.videoHeight) return;
+    const canvas = dom.gridArea.querySelector(`.grid-item[data-index="${index}"] canvas:not(.thumbnail-crossfade)`);
+    if (!canvas || !isCurrentGridThumbnail(canvas, file) || canvas._thumbnailReady) return;
+    let staged;
+    try {
+        const high = upgradedGridThumbnails.size < (isLowEndHardware ? 8 : 20);
+        staged = document.createElement('canvas');
+        const size = gridThumbnailTierWidth(high ? 2 : 0);
+        const ctx = drawBoundedThumbnail(video, staged, size, video.videoWidth, video.videoHeight);
+        drawVideoThumbnailPlaySymbol(ctx, staged);
+        if (!isCurrentGridThumbnail(canvas, file) || canvas._thumbnailReady) return;
+        canvas.width = staged.width;
+        canvas.height = staged.height;
+        canvas.getContext('2d', { alpha: true }).drawImage(staged, 0, 0);
+        if (high) {
+            canvas._shogaThumbnailTier = 2;
+            upgradedGridThumbnails.add(canvas);
+        }
+        markGridThumbnailLoaded(canvas, true);
+        lazyThumbnailObserver.observe(canvas);
+    } catch (_) {
+        if (isCurrentGridThumbnail(canvas, file) && !canvas._thumbnailReady) {
+            try { paintThumbnailFallback(canvas, gridThumbnailTierWidth(0)); } catch (_) {}
+        }
+    } finally {
+        if (staged) staged.width = staged.height = 0;
     }
 }
 
@@ -3752,8 +3827,9 @@ function recordAdaptiveImageTransfer(file, bytes, elapsed) {
     if (adaptiveImageNetworkSamples.size > 8) adaptiveImageNetworkSamples.delete(adaptiveImageNetworkSamples.keys().next().value);
 }
 
-function jellyfinImageUrl(file, maxWidth) {
-    return file.serverUrl + '/Items/' + encodeURIComponent(file.id) + '/Images/Primary?maxWidth=' + maxWidth;
+function jellyfinImageUrl(file, maxWidth, imageType = 'Primary') {
+    const type = imageType === 'Thumb' || imageType === 'Backdrop/0' ? imageType : 'Primary';
+    return file.serverUrl + '/Items/' + encodeURIComponent(file.id) + '/Images/' + type + '?maxWidth=' + maxWidth;
 }
 
 function isRetryableJellyfinImageError(error) {
@@ -3823,7 +3899,28 @@ async function validateJellyfinOriginalImage(blob, lowMemory) {
     return blob.type === info.mime ? blob : blob.slice(0, blob.size, info.mime);
 }
 
+const jellyfinVideoThumbnailTypes = new WeakMap();
+
 async function jellyfinImageBlob(file, maxWidth, signal, options = {}) {
+    if (file?.isJellyfin && options.thumbnail && !options.original && isVideoFileLike(file)) {
+        const types = ['Primary', 'Thumb', 'Backdrop/0'];
+        const preferred = jellyfinVideoThumbnailTypes.get(file);
+        const order = preferred ? [preferred, ...types.filter(type => type !== preferred)] : types;
+        let lastError;
+        for (const imageType of order) {
+            if (signal?.aborted && lastError) throw lastError;
+            try {
+                const blob = await fetchJellyfinImageBlob(file, maxWidth, signal,
+                    { ...options, imageType, allowOriginalFallback: false });
+                jellyfinVideoThumbnailTypes.set(file, imageType);
+                return blob;
+            } catch (error) {
+                if (signal?.aborted || (error?.status !== 404 && error?.status !== 415)) throw error;
+                lastError = error;
+            }
+        }
+        throw lastError;
+    }
     try {
         return await fetchJellyfinImageBlob(file, maxWidth, signal, options);
     } catch (error) {
@@ -3833,13 +3930,13 @@ async function jellyfinImageBlob(file, maxWidth, signal, options = {}) {
     }
 }
 
-async function fetchJellyfinImageBlob(file, maxWidth, signal, { thumbnail = false, reduced = false, original = false, maxHeight = null, quality = null, timeoutMs = null, priority = 'auto', thumbnailFormat = 'Jpg' } = {}) {
+async function fetchJellyfinImageBlob(file, maxWidth, signal, { thumbnail = false, reduced = false, original = false, maxHeight = null, quality = null, timeoutMs = null, priority = 'auto', thumbnailFormat = 'Jpg', imageType = 'Primary' } = {}) {
     const deadline = createJellyfinRequestDeadline(signal, timeoutMs || (thumbnail ? 9000 : 30000));
     const started = Date.now();
     const lowMemory = typeof isLowEndHardware !== 'undefined' && isLowEndHardware;
     const maxBytes = (thumbnail ? (original ? (lowMemory ? 4 : 8) : 2) : (lowMemory ? 16 : 64)) * 1024 * 1024;
     const url = original ? file.serverUrl + '/Items/' + encodeURIComponent(file.id) + '/File' :
-        jellyfinImageUrl(file, maxWidth) +
+        jellyfinImageUrl(file, maxWidth, imageType) +
         (maxHeight || thumbnail || reduced ? '&maxHeight=' + (maxHeight || maxWidth * 4) : '') +
         (quality !== null || thumbnail ? '&quality=' + (quality ?? 50) : '') +
         (thumbnail && thumbnailFormat ? '&format=' + thumbnailFormat : '');
@@ -8013,6 +8110,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                 mediaEl.onloadeddata = function () {
                     if (this.isConnected && files[idx] === sourceVideoFile && this.readyState >= 2) {
                         this._shogaReadyVideoFile = sourceVideoFile;
+                        refreshGridThumbnailFromVideo(this, sourceVideoFile, idx);
                         releaseViewerPlaceholder(this);
                     }
                 };
@@ -8281,6 +8379,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                     mediaEl.onloadeddata = function () {
                         if (this.isConnected && files[idx] === sourceVideoFile && this.readyState >= 2) {
                             this._shogaReadyVideoFile = sourceVideoFile;
+                            refreshGridThumbnailFromVideo(this, sourceVideoFile, idx);
                             releaseViewerPlaceholder(this);
                         }
                     };
