@@ -512,45 +512,94 @@ const taskQueueAdapter = taskQueueFactory && taskQueueFactory.createAsyncTaskQue
 
 async function checkAnimated(file) {
     if (!file) return false;
-    if (file.isJellyfin) return false;
     if (isVideoFile(file)) return true;
     if (file.isAnimated !== undefined) return file.isAnimated;
-    if (file.type !== 'image/webp' && file.type !== 'image/gif') {
-        file.isAnimated = false;
-        return false;
-    }
+    const format = animationImageFormat(file);
+    if (!format || (file.isJellyfin && format === 'avif')) return false;
+    if (file.isJellyfin || format === 'apng') return true;
     try {
-        const buffer = await file.slice(0, 1024).arrayBuffer();
-        const view = new Uint8Array(buffer);
-        if (file.type === 'image/webp') {
-            if (view.length >= 21 &&
-                view[0] === 82 && view[1] === 73 && view[2] === 70 && view[3] === 70 &&
-                view[8] === 87 && view[9] === 69 && view[10] === 66 && view[11] === 80) {
-                let offset = 12;
-                while (offset + 8 <= view.length) {
-                    const chunkId = String.fromCharCode(view[offset], view[offset + 1], view[offset + 2], view[offset + 3]);
-                    if (chunkId === 'VP8X') {
-                        if (offset + 9 > view.length) break;
-                        const flags = view[offset + 8];
-                        file.isAnimated = (flags & 2) !== 0;
-                        return file.isAnimated;
-                    }
-                    const chunkSize = (view[offset + 4] | (view[offset + 5] << 8) | (view[offset + 6] << 16) | (view[offset + 7] << 24)) >>> 0;
-                    const nextOffset = offset + 8 + chunkSize + (chunkSize & 1);
-                    if (nextOffset <= offset || nextOffset > view.length) break;
-                    offset = nextOffset;
-                }
-            }
-            file.isAnimated = false;
-        } else if (file.type === 'image/gif') {
-            const str = String.fromCharCode.apply(null, view);
-            file.isAnimated = str.includes('NETSCAPE2.0');
-        }
-    } catch (e) {
-        console.error('Error checking animation:', e);
-        file.isAnimated = false;
+        const bytes = new Uint8Array(await file.slice(0, 65536).arrayBuffer());
+        file.isAnimated = animationHeaderState(bytes, format) !== false;
+    } catch (_) {
+        file.isAnimated = true;
     }
     return file.isAnimated;
+}
+
+function animationImageFormat(file) {
+    const type = String(file?.type || '').toLowerCase();
+    const match = /^image\/(gif|apng|webp|png|avif)$/.exec(type);
+    if (match) return match[1];
+    return /\.(gif|apng|webp|png|avif)$/i.exec(file?.name || '')?.[1].toLowerCase() || null;
+}
+
+function animationHeaderState(bytes, format) {
+    const ascii = (offset, value) => [...value].every((c, i) => bytes[offset + i] === c.charCodeAt(0));
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (format === 'apng') return true;
+    if (format === 'gif') {
+        if (bytes.length < 13 || !(ascii(0, 'GIF87a') || ascii(0, 'GIF89a'))) return null;
+        let p = 13 + ((bytes[10] & 128) ? 3 * (2 << (bytes[10] & 7)) : 0);
+        let frames = 0;
+        while (p < bytes.length) {
+            const tag = bytes[p++];
+            if (tag === 0x3b) return frames === 1 ? false : null;
+            if (tag === 0x2c) {
+                if (++frames > 1) return true;
+                if (p + 9 > bytes.length) return null;
+                const flags = bytes[p + 8];
+                p += 9 + ((flags & 128) ? 3 * (2 << (flags & 7)) : 0) + 1;
+            } else if (tag === 0x21) {
+                p++;
+            } else return null;
+            let length;
+            do {
+                if (p >= bytes.length) return null;
+                length = bytes[p++];
+                p += length;
+            } while (length);
+        }
+        return null;
+    }
+    if (format === 'webp') {
+        if (bytes.length < 20 || !ascii(0, 'RIFF') || !ascii(8, 'WEBP')) return null;
+        for (let offset = 12; offset + 8 <= bytes.length;) {
+            const length = view.getUint32(offset + 4, true);
+            if (ascii(offset, 'VP8X')) return length >= 10 && offset + 9 <= bytes.length ? !!(bytes[offset + 8] & 2) : null;
+            if (ascii(offset, 'VP8 ') || ascii(offset, 'VP8L')) return false;
+            const next = offset + 8 + length + (length & 1);
+            if (next > bytes.length) return null;
+            offset = next;
+        }
+        return null;
+    }
+    if (format === 'png') {
+        if (bytes.length < 8 || view.getUint32(0) !== 0x89504e47 || view.getUint32(4) !== 0x0d0a1a0a) return null;
+        return adaptivePngMayAnimate(bytes);
+    }
+    if (format === 'avif') {
+        if (bytes.length < 16 || !ascii(4, 'ftyp')) return null;
+        const end = view.getUint32(0);
+        if (end < 16 || end > bytes.length) return null;
+        let still = ascii(8, 'avif');
+        if (ascii(8, 'avis')) return true;
+        for (let offset = 16; offset + 4 <= end; offset += 4) {
+            if (ascii(offset, 'avis')) return true;
+            still ||= ascii(offset, 'avif');
+        }
+        return still ? false : null;
+    }
+    return null;
+}
+
+function jellyfinPhotoMime(item) {
+    for (const name of [item.Path, item.MediaSources?.[0]?.Path, item.Name]) {
+        const ext = /\.([a-z0-9]+)$/i.exec(name || '')?.[1].toLowerCase();
+        if (['gif', 'apng', 'webp', 'png'].includes(ext)) return 'image/' + ext;
+        if (['jpg', 'jpeg'].includes(ext)) return 'image/jpeg';
+    }
+    const container = String(item.MediaSources?.[0]?.Container || item.Container || '').toLowerCase();
+    return ['gif', 'apng', 'webp', 'png'].includes(container) ? 'image/' + container : 'image/jpeg';
 }
 
 function enqueueTask(isValid, run, onCancel) {
@@ -1784,7 +1833,8 @@ async function boundedRemotePreviewBitmap(file, width, quality, signal) {
     if (!(w > 0 && h > 0 && w <= width && h <= width * 4) || signal?.aborted) {
         throw new Error('Remote thumbnail dimensions exceed the requested bounds.');
     }
-    return decodeThumbnailBitmap(blob, undefined, signal);
+    return /^image\/(?:gif|apng|webp)$/i.test(blob.type || '') ?
+        decodeMotionThumbnail(blob, width, signal) : decodeThumbnailBitmap(blob, undefined, signal);
 }
 
 function thumbnailTargetWidth(size, width, height) {
@@ -2081,16 +2131,28 @@ async function decodeThumbnailBitmap(blob, options, signal) {
 
 async function loadJellyfinThumbnail(file, size, signal) {
     let reduced = false;
-    for (let attempt = 0; attempt < 3; attempt++) {
+    const motion = file?.isJellyfin && ['gif', 'apng', 'webp', 'png'].includes(animationImageFormat(file));
+    let nativeFormat = false, original = false;
+    const attempts = motion ? 4 : 3;
+    for (let attempt = 0; attempt < attempts; attempt++) {
         let decoding = false;
         try {
             const slowNetwork = typeof viewerPreviewSize === 'function' && viewerPreviewSize(file) > 0;
             const blob = await jellyfinImageBlob(file, reduced ? Math.ceil(size / 2) : size, signal,
-                { thumbnail: true, reduced, allowOriginalFallback: !slowNetwork });
+                { thumbnail: true, reduced, allowOriginalFallback: !motion && !slowNetwork,
+                    ...(motion ? { thumbnailFormat: nativeFormat ? null : 'Jpg', original } : {}) });
             decoding = true;
+            if (motion || /^image\/(?:gif|apng|webp)$/i.test(blob.type || '')) {
+                return await decodeMotionThumbnail(blob, size, signal);
+            }
             return await decodeThumbnailBitmap(blob, undefined, signal);
         } catch (error) {
-            if (signal?.aborted || attempt === 2) throw error;
+            if (signal?.aborted || attempt === attempts - 1) throw error;
+            if (motion && (decoding || [400, 404, 415].includes(error?.status))) {
+                if (!nativeFormat) { nativeFormat = true; continue; }
+                if (!original) { original = true; continue; }
+                throw error;
+            }
             if (!reduced && (decoding || error?.code === 'JELLYFIN_IMAGE_TOO_LARGE')) {
                 reduced = true;
                 continue;
@@ -2100,6 +2162,7 @@ async function loadJellyfinThumbnail(file, size, signal) {
         }
     }
 }
+
 
 function drawBoundedThumbnail(source, canvas, size, width, height) {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
@@ -2223,6 +2286,25 @@ function withLocalImageThumbnailFrame(file, signal, draw) {
     });
 }
 
+async function decodeMotionThumbnail(blob, size, signal) {
+    try {
+        return await decodeThumbnailBitmap(blob, undefined, signal);
+    } catch (error) {
+        if (signal?.aborted) throw error;
+        const canvas = document.createElement('canvas');
+        try {
+            await withLocalImageThumbnailFrame(blob, signal, img => {
+                drawBoundedThumbnail(img, canvas, size, img.naturalWidth, img.naturalHeight);
+            });
+            canvas.close = () => { canvas.width = canvas.height = 0; };
+            return canvas;
+        } catch (fallbackError) {
+            canvas.width = canvas.height = 0;
+            throw fallbackError;
+        }
+    }
+}
+
 async function generateHighPerfThumbnail(file, canvas, signal) {
     const THUMB_SIZE = gridThumbnailTierWidth(0);
     if (!isCurrentGridThumbnail(canvas, file)) return;
@@ -2277,10 +2359,27 @@ async function generateHighPerfThumbnail(file, canvas, signal) {
     if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted) return;
     let bitmap = null;
     let dimensions = null;
+    let nativeAttempted = false;
     try {
+        const format = animationImageFormat(file);
+        const native = format === 'gif' || format === 'apng' || (format && await checkAnimated(file));
+        if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted || canvas._thumbnailReady) return;
+        if (native) {
+            nativeAttempted = true;
+            try {
+                await withLocalImageThumbnailFrame(file, signal, img => {
+                    if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted || canvas._thumbnailReady) return;
+                    drawBoundedThumbnail(img, canvas, THUMB_SIZE, img.naturalWidth, img.naturalHeight);
+                    markGridThumbnailLoaded(canvas, true);
+                });
+                return;
+            } catch (error) {
+                if (signal?.aborted || !isCurrentGridThumbnail(canvas, file) || canvas._thumbnailReady) return;
+            }
+        }
         dimensions = await boundedLocalPreviewSize(file);
         if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted) return;
-        const options = dimensions ? localPreviewOptions(THUMB_SIZE, dimensions, 'low') :
+        const options = native ? undefined : dimensions ? localPreviewOptions(THUMB_SIZE, dimensions, 'low') :
             { resizeWidth: THUMB_SIZE, resizeQuality: 'low' };
         bitmap = await decodeThumbnailBitmap(file, options, signal);
         if (!isCurrentGridThumbnail(canvas, file) || signal?.aborted || canvas._thumbnailReady) return;
@@ -2291,7 +2390,7 @@ async function generateHighPerfThumbnail(file, canvas, signal) {
         bitmap?.close?.();
         bitmap = null;
         if (signal?.aborted || !isCurrentGridThumbnail(canvas, file) || canvas._thumbnailReady) return;
-        if (error?.name === 'AbortError' && !dimensions) {
+        if (nativeAttempted || (error?.name === 'AbortError' && !dimensions && !animationImageFormat(file))) {
             reportThumbnailError(file, canvas, error);
             return;
         }
@@ -2747,7 +2846,7 @@ async function restoreBookmark(id) {
                         return;
                     }
                     const { serverUrl, accessToken, userId } = jellyfinConfig;
-                    let url = `${serverUrl}/Users/${encodeURIComponent(userId)}/Items?Fields=MediaSources&SortBy=SortName`;
+                    let url = `${serverUrl}/Users/${encodeURIComponent(userId)}/Items?Fields=MediaSources,Path&SortBy=SortName`;
                     if (target.id) url += `&ParentId=${encodeURIComponent(target.id)}`;
 
                     const result = await fetchJellyfinBookmarkItems(url, accessToken, restoreGeneration);
@@ -2761,7 +2860,7 @@ async function restoreBookmark(id) {
                             if (item.IsFolder) {
                                 newFolders.push({ name: item.Name, isJellyfin: true, id: item.Id });
                             } else if (item.MediaType === 'Video' || item.MediaType === 'Photo') {
-                                let mimeType = item.MediaType === 'Video' ? 'video/mp4' : 'image/jpeg';
+                                let mimeType = item.MediaType === 'Video' ? 'video/mp4' : jellyfinPhotoMime(item);
                                 let ext = item.MediaType === 'Video' ? '.mp4' : '.jpg';
                                 let hasExt = /\.[a-z0-9]+$/i.test(item.Name);
                                 newFiles.push({
@@ -3944,6 +4043,43 @@ async function jellyfinImageBlob(file, maxWidth, signal, options = {}) {
     }
 }
 
+async function probeJellyfinAnimation(file, format, signal) {
+    const deadline = createJellyfinRequestDeadline(signal, 3500);
+    try {
+        return await deadline.race(async () => {
+            const response = await fetch(file.serverUrl + '/Items/' + encodeURIComponent(file.id) + '/File', {
+                headers: { Authorization: jellyfinAuthorization(file.accessToken), Range: 'bytes=0-65535' },
+                credentials: 'omit', cache: 'no-store', signal: deadline.signal
+            });
+            if (!response.ok) {
+                void response.body?.cancel?.().catch(() => {});
+                return null;
+            }
+            const reader = response.body?.getReader?.();
+            if (!reader) return null;
+            const bytes = new Uint8Array(65536);
+            let length = 0;
+            try {
+                while (length < bytes.length) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+                    const chunk = value.subarray(0, bytes.length - length);
+                    bytes.set(chunk, length);
+                    length += chunk.length;
+                }
+            } finally {
+                void reader.cancel().catch(() => {});
+                try { reader.releaseLock(); } catch (_) {}
+            }
+            return animationHeaderState(bytes.subarray(0, length), format);
+        });
+    } catch (_) {
+        return null;
+    } finally {
+        deadline.dispose();
+    }
+}
+
 async function fetchJellyfinImageBlob(file, maxWidth, signal, { thumbnail = false, reduced = false, original = false, maxHeight = null, quality = null, timeoutMs = null, priority = 'auto', thumbnailFormat = 'Jpg', imageType = 'Primary' } = {}) {
     const deadline = createJellyfinRequestDeadline(signal, timeoutMs || (thumbnail ? 9000 : 30000));
     const started = Date.now();
@@ -4398,7 +4534,7 @@ async function loadJellyfinFolder(parentId = null, folderName = 'Jellyfin', grid
     });
     try {
         const { serverUrl, accessToken, userId } = jellyfinConfig;
-        let url = `${serverUrl}/Users/${encodeURIComponent(userId)}/Items?Fields=MediaSources&SortBy=SortName`;
+        let url = `${serverUrl}/Users/${encodeURIComponent(userId)}/Items?Fields=MediaSources,Path&SortBy=SortName`;
         if (parentId) url += `&ParentId=${encodeURIComponent(parentId)}`;
 
         const snapshot = navigation?.restoreSnapshot ? readJellyfinFolderSnapshot(navigation.stack.at(-1), jellyfinConfig) : null;
@@ -4434,7 +4570,7 @@ async function loadJellyfinFolder(parentId = null, folderName = 'Jellyfin', grid
                     id: item.Id
                 });
             } else if (item.MediaType === 'Video' || item.MediaType === 'Photo') {
-                let mimeType = item.MediaType === 'Video' ? 'video/mp4' : 'image/jpeg';
+                let mimeType = item.MediaType === 'Video' ? 'video/mp4' : jellyfinPhotoMime(item);
                 let ext = item.MediaType === 'Video' ? '.mp4' : '.jpg';
                 let hasExt = /\.[a-z0-9]+$/i.test(item.Name);
                 newFiles.push({
@@ -6208,6 +6344,9 @@ async function fetchViewerJellyfinImage(img, sourceFile, isCurrentLoad, fallback
     try {
         let blob;
         let reduced = fallback;
+        const format = animationImageFormat(sourceFile);
+        let preserveAnimation = sourceFile.isAnimated === true ||
+            (['gif', 'apng', 'webp', 'png'].includes(format) && sourceFile.isAnimated !== false);
         const plan = viewerResolutionPlan(img, sourceFile);
         const preview = img._shogaPreviewRequest;
         const previewSize = viewerPreviewSize(sourceFile);
@@ -6221,14 +6360,23 @@ async function fetchViewerJellyfinImage(img, sourceFile, isCurrentLoad, fallback
             try {
                 requestedPlan = reduced ? { ...plan, width: Math.max(1, Math.floor(plan.width / 2)),
                     height: Math.max(1, Math.floor(plan.height / 2)), reduced: true } : plan;
-                blob = await queueJellyfinViewerRequest(img, controller.signal, () =>
-                    isCurrentLoad() ? jellyfinImageBlob(sourceFile, requestedPlan.width, controller.signal, {
-                        maxHeight: requestedPlan.height, reduced, quality: reduced ? 72 : 86
-                    }) : null);
+                blob = await queueJellyfinViewerRequest(img, controller.signal, async () => {
+                    if (!isCurrentLoad() || controller.signal.aborted) return null;
+                    if (preserveAnimation && sourceFile.isAnimated === undefined && ['webp', 'png'].includes(format)) {
+                        const animated = await probeJellyfinAnimation(sourceFile, format, controller.signal);
+                        if (!isCurrentLoad() || controller.signal.aborted) return null;
+                        if (animated !== null) sourceFile.isAnimated = animated;
+                        preserveAnimation = animated !== false;
+                    }
+                    return jellyfinImageBlob(sourceFile, requestedPlan.width, controller.signal, {
+                        maxHeight: requestedPlan.height, reduced, quality: reduced ? 72 : 86, original: preserveAnimation
+                    });
+                });
                 break;
             } catch (error) {
                 if (!isCurrentLoad() || controller.signal.aborted) return null;
                 if (attempt === 2 || !dom.viewerContent.contains(img)) throw error;
+                if (preserveAnimation && error?.code === 'JELLYFIN_IMAGE_TOO_LARGE') throw error;
                 if (!reduced && error?.code === 'JELLYFIN_IMAGE_TOO_LARGE') {
                     reduced = true;
                     continue;
@@ -6242,8 +6390,9 @@ async function fetchViewerJellyfinImage(img, sourceFile, isCurrentLoad, fallback
         }
         if (!blob || !isCurrentLoad() || controller.signal.aborted) return null;
         const bounded = await boundAdaptiveRemoteBlob(blob, requestedPlan, controller.signal,
-            /\.(?:gif|apng)$/i.test(sourceFile.name || ''));
+            sourceFile.isAnimated === true || format === 'gif' || format === 'apng');
         if (!bounded || !isCurrentLoad() || controller.signal.aborted) return null;
+        if (bounded.animated || blob._shogaOriginal) sourceFile.isAnimated = bounded.animated;
         if (bounded.source || bounded.original) {
             if (bounded.width && bounded.height) {
                 sourceFile._shogaAdaptiveNativeWidth = bounded.width;
@@ -8259,6 +8408,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                                 return;
                             }
                             rememberAdaptiveViewerDimensions(this, sourceFile);
+                            if (sourceFile.isJellyfin && idx === currentIndex && dom.viewerContent.contains(this)) void updateUpscaleUIState();
                             this._shogaRetryCount = 0;
                             this._shogaLoadReady = true;
                             delete this.dataset.loadFailed;
@@ -8531,6 +8681,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                                     return;
                                 }
                                 rememberAdaptiveViewerDimensions(this, sourceFile);
+                            if (sourceFile.isJellyfin && idx === currentIndex && dom.viewerContent.contains(this)) void updateUpscaleUIState();
                                 this._shogaRetryCount = 0;
                                 this._shogaLoadReady = true;
                                 delete this.dataset.loadFailed;
@@ -8612,6 +8763,7 @@ async function updateUpscaleUIState() {
     if (!currentFile) return;
 
     const isAnim = await checkAnimated(currentFile) || isVideoFileLike(currentFile);
+    if (viewMode !== 'VIEWER' || files[currentIndex] !== currentFile) return;
 
     const advancedUpscaleButtons = document.querySelectorAll('#upscale-adptv, #upscale-anime4k, #upscale-xbrz, #upscale-fsr');
     const bilinearBtn = document.getElementById('upscale-bilinear');
