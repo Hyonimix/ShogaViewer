@@ -1688,7 +1688,7 @@ function pumpRemoteThumbnailRetries() {
     const now = Date.now();
     let next = Infinity;
     for (const [canvas, retry] of pendingRemoteThumbnailRetries) {
-        if (!canvas.isConnected || canvas.fileData !== retry.file || retry.epoch !== gridThumbnailEpoch) {
+        if (!canvas.isConnected || canvas.fileData !== retry.file || retry.epoch !== gridThumbnailEpoch || canvas._thumbnailReady) {
             pendingRemoteThumbnailRetries.delete(canvas);
         } else if (retry.at <= now) {
             pendingRemoteThumbnailRetries.delete(canvas);
@@ -2131,16 +2131,19 @@ async function decodeThumbnailBitmap(blob, options, signal) {
 
 async function loadJellyfinThumbnail(file, size, signal) {
     let reduced = false;
-    const motion = file?.isJellyfin && ['gif', 'apng', 'webp', 'png'].includes(animationImageFormat(file));
-    let nativeFormat = false, original = false;
-    const attempts = motion ? 4 : 3;
+    const animationFormat = file?.isJellyfin ? animationImageFormat(file) : null;
+    const motion = ['gif', 'apng', 'webp', 'png'].includes(animationFormat);
+    let thumbnailFormat = motion && (animationFormat !== 'png' || file.isAnimated === true) ? null : 'Jpg';
+    let alternateTried = false;
+    let original = false;
+    const attempts = motion ? 5 : 3;
     for (let attempt = 0; attempt < attempts; attempt++) {
         let decoding = false;
         try {
             const slowNetwork = typeof viewerPreviewSize === 'function' && viewerPreviewSize(file) > 0;
             const blob = await jellyfinImageBlob(file, reduced ? Math.ceil(size / 2) : size, signal,
                 { thumbnail: true, reduced, allowOriginalFallback: !motion && !slowNetwork,
-                    ...(motion ? { thumbnailFormat: nativeFormat ? null : 'Jpg', original } : {}) });
+                    ...(motion ? { thumbnailFormat, original, motionOriginal: original } : {}) });
             decoding = true;
             if (motion || /^image\/(?:gif|apng|webp)$/i.test(blob.type || '')) {
                 return await decodeMotionThumbnail(blob, size, signal);
@@ -2148,10 +2151,19 @@ async function loadJellyfinThumbnail(file, size, signal) {
             return await decodeThumbnailBitmap(blob, undefined, signal);
         } catch (error) {
             if (signal?.aborted || attempt === attempts - 1) throw error;
-            if (motion && (decoding || [400, 404, 415].includes(error?.status))) {
-                if (!nativeFormat) { nativeFormat = true; continue; }
-                if (!original) { original = true; continue; }
-                throw error;
+            const conversionFailed = decoding || error?.code === 'JELLYFIN_IMAGE_TOO_LARGE' ||
+                [400, 404, 415, 422].includes(error?.status) ||
+                (error?.status >= 500 && error?.status <= 599);
+            if (motion && conversionFailed) {
+                if (original) throw error;
+                if (!alternateTried) {
+                    alternateTried = true;
+                    thumbnailFormat = thumbnailFormat ? null : 'Jpg';
+                    if (error?.code === 'JELLYFIN_IMAGE_TOO_LARGE') reduced = true;
+                } else {
+                    original = true;
+                }
+                continue;
             }
             if (!reduced && (decoding || error?.code === 'JELLYFIN_IMAGE_TOO_LARGE')) {
                 reduced = true;
@@ -2162,7 +2174,6 @@ async function loadJellyfinThumbnail(file, size, signal) {
         }
     }
 }
-
 
 function drawBoundedThumbnail(source, canvas, size, width, height) {
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
@@ -2287,10 +2298,7 @@ function withLocalImageThumbnailFrame(file, signal, draw) {
 }
 
 async function decodeMotionThumbnail(blob, size, signal) {
-    try {
-        return await decodeThumbnailBitmap(blob, undefined, signal);
-    } catch (error) {
-        if (signal?.aborted) throw error;
+    const nativeFrame = async () => {
         const canvas = document.createElement('canvas');
         try {
             await withLocalImageThumbnailFrame(blob, signal, img => {
@@ -2298,10 +2306,24 @@ async function decodeMotionThumbnail(blob, size, signal) {
             });
             canvas.close = () => { canvas.width = canvas.height = 0; };
             return canvas;
-        } catch (fallbackError) {
+        } catch (error) {
             canvas.width = canvas.height = 0;
-            throw fallbackError;
+            throw error;
         }
+    };
+    if (blob._shogaOriginal) {
+        try {
+            return await nativeFrame();
+        } catch (error) {
+            if (signal?.aborted) throw error;
+            return decodeThumbnailBitmap(blob, undefined, signal);
+        }
+    }
+    try {
+        return await decodeThumbnailBitmap(blob, undefined, signal);
+    } catch (error) {
+        if (signal?.aborted) throw error;
+        return nativeFrame();
     }
 }
 
@@ -2408,6 +2430,28 @@ async function generateHighPerfThumbnail(file, canvas, signal) {
         }
     } finally {
         bitmap?.close?.();
+    }
+}
+
+function refreshGridThumbnailFromImage(img, file, index) {
+    if (files[index] !== file || !isViewerImageReady(img, file)) return;
+    const canvas = dom.gridArea.querySelector(`.grid-item[data-index="${index}"] canvas:not(.thumbnail-crossfade)`);
+    if (!canvas || !isCurrentGridThumbnail(canvas, file) || canvas._thumbnailReady) return;
+    let staged;
+    try {
+        staged = document.createElement('canvas');
+        drawBoundedThumbnail(img, staged, gridThumbnailTierWidth(0), img.naturalWidth, img.naturalHeight);
+        if (!isCurrentGridThumbnail(canvas, file) || canvas._thumbnailReady) return;
+        canvas.width = staged.width;
+        canvas.height = staged.height;
+        canvas.getContext('2d', { alpha: true }).drawImage(staged, 0, 0);
+        canvas._shogaThumbnailTier = 0;
+        pendingRemoteThumbnailRetries.delete(canvas);
+        markGridThumbnailLoaded(canvas, true);
+        lazyThumbnailObserver.observe(canvas);
+    } catch (_) {
+    } finally {
+        if (staged) staged.width = staged.height = 0;
     }
 }
 
@@ -4080,11 +4124,11 @@ async function probeJellyfinAnimation(file, format, signal) {
     }
 }
 
-async function fetchJellyfinImageBlob(file, maxWidth, signal, { thumbnail = false, reduced = false, original = false, maxHeight = null, quality = null, timeoutMs = null, priority = 'auto', thumbnailFormat = 'Jpg', imageType = 'Primary' } = {}) {
+async function fetchJellyfinImageBlob(file, maxWidth, signal, { thumbnail = false, reduced = false, original = false, maxHeight = null, quality = null, timeoutMs = null, priority = 'auto', thumbnailFormat = 'Jpg', imageType = 'Primary', motionOriginal = false } = {}) {
     const deadline = createJellyfinRequestDeadline(signal, timeoutMs || (thumbnail ? 9000 : 30000));
     const started = Date.now();
     const lowMemory = typeof isLowEndHardware !== 'undefined' && isLowEndHardware;
-    const maxBytes = (thumbnail ? (original ? (lowMemory ? 4 : 8) : 2) : (lowMemory ? 16 : 64)) * 1024 * 1024;
+    const maxBytes = (thumbnail ? (original ? (motionOriginal ? (lowMemory ? 8 : 16) : (lowMemory ? 4 : 8)) : 2) : (lowMemory ? 16 : 64)) * 1024 * 1024;
     const url = original ? file.serverUrl + '/Items/' + encodeURIComponent(file.id) + '/File' :
         jellyfinImageUrl(file, maxWidth, imageType) +
         (maxHeight || thumbnail || reduced ? '&maxHeight=' + (maxHeight || maxWidth * 4) : '') +
@@ -8411,6 +8455,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                             if (sourceFile.isJellyfin && idx === currentIndex && dom.viewerContent.contains(this)) void updateUpscaleUIState();
                             this._shogaRetryCount = 0;
                             this._shogaLoadReady = true;
+                            refreshGridThumbnailFromImage(this, sourceFile, idx);
                             delete this.dataset.loadFailed;
                             if (sourceFile.isJellyfin && dom.viewerContent.contains(this)) populateAdjacentViewerSlots(currentRenderToken);
                             releaseViewerPlaceholder(this);
@@ -8684,6 +8729,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                             if (sourceFile.isJellyfin && idx === currentIndex && dom.viewerContent.contains(this)) void updateUpscaleUIState();
                                 this._shogaRetryCount = 0;
                                 this._shogaLoadReady = true;
+                                refreshGridThumbnailFromImage(this, sourceFile, idx);
                                 delete this.dataset.loadFailed;
                                 if (sourceFile.isJellyfin && dom.viewerContent.contains(this)) populateAdjacentViewerSlots(currentRenderToken);
                                 releaseViewerPlaceholder(this);
