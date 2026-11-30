@@ -1394,13 +1394,14 @@ const lazyThumbnailObserver = new IntersectionObserver((entries) => {
             if (canvas._thumbnailReady) {
                 nearbyMediumThumbnails.set(canvas, file);
             } else if (!canvas.classList.contains('loaded')) {
-                cancelMediumGridThumbnail();
+                cancelMediumGridThumbnail(false);
                 gridThumbnailScheduler.enqueue(canvas, file);
             }
         } else {
             nearbyMediumThumbnails.delete(canvas);
             gridThumbnailAttempts.delete(canvas);
-            if (activeMediumThumbnail?.canvas === canvas) cancelMediumGridThumbnail();
+            if (activeMediumThumbnail?.canvas === canvas) cancelMediumGridThumbnail(false);
+            cancelGridThumbnailFade(canvas);
             gridThumbnailScheduler.remove(canvas);
         }
     }
@@ -1734,10 +1735,11 @@ const localPreviewSizes = new WeakMap();
 let activeMediumThumbnail = null;
 let mediumThumbnailTimer = null;
 let remoteUpgradeAfter = 0;
-let activeGridThumbnailFade = null;
+const activeGridThumbnailFades = new Map();
+const GRID_THUMBNAIL_FADE_MS = 2400;
 
-function cancelMediumGridThumbnail() {
-    cancelGridThumbnailFade();
+function cancelMediumGridThumbnail(cancelFades = true) {
+    if (cancelFades) cancelGridThumbnailFade();
     clearTimeout(mediumThumbnailTimer);
     mediumThumbnailTimer = null;
     activeMediumThumbnail?.controller.abort();
@@ -1871,7 +1873,7 @@ async function stageThumbnail(file, size, tier, signal, videoFrame = null) {
 }
 
 function discardOffscreenGridThumbnail(canvas) {
-    if (activeGridThumbnailFade?.staged === canvas) cancelGridThumbnailFade();
+    cancelGridThumbnailFade(canvas);
     const file = canvas.fileData;
     upgradedGridThumbnails.delete(canvas);
     nearbyMediumThumbnails.delete(canvas);
@@ -1900,10 +1902,18 @@ function setGridThumbnailGeometry(canvas, aspect) {
     canvas.style.setProperty('--thumbnail-inverse-aspect', 1 / aspect);
 }
 
-function cancelGridThumbnailFade() {
-    const fade = activeGridThumbnailFade;
+function gridThumbnailFadeLimit() {
+    return isLowEndHardware ? 4 : 8;
+}
+
+function cancelGridThumbnailFade(canvas) {
+    if (canvas === undefined) {
+        for (const target of activeGridThumbnailFades.keys()) cancelGridThumbnailFade(target);
+        return;
+    }
+    const fade = activeGridThumbnailFades.get(canvas);
     if (!fade) return;
-    activeGridThumbnailFade = null;
+    activeGridThumbnailFades.delete(canvas);
     clearTimeout(fade.timer);
     fade.previous.removeEventListener('animationend', fade.finish);
     fade.previous.remove();
@@ -1915,12 +1925,15 @@ function startGridThumbnailFade(previous, staged, file, aspect) {
         if (viewMode !== 'GRID' || document.hidden ||
             typeof matchMedia !== 'function' ||
             matchMedia('(prefers-reduced-motion: reduce)').matches ||
-            !Number.isFinite(visibleGridThumbnailPriority(staged, file))) return false;
+            !Number.isFinite(visibleGridThumbnailPriority(staged, file)) ||
+            activeGridThumbnailFades.size >= gridThumbnailFadeLimit()) return false;
         const fade = { previous, staged, timer: null, finish: null };
         fade.finish = () => {
-            if (activeGridThumbnailFade === fade) cancelGridThumbnailFade();
+            if (activeGridThumbnailFades.get(staged) !== fade) return;
+            cancelGridThumbnailFade(staged);
+            scheduleMediumGridThumbnail();
         };
-        activeGridThumbnailFade = fade;
+        activeGridThumbnailFades.set(staged, fade);
         setGridThumbnailGeometry(previous, aspect);
         previous.className = 'thumbnail-crossfade';
         previous._thumbnailReady = false;
@@ -1928,16 +1941,16 @@ function startGridThumbnailFade(previous, staged, file, aspect) {
         previous.setAttribute('aria-hidden', 'true');
         previous.addEventListener('animationend', fade.finish, { once: true });
         staged.after(previous);
-        fade.timer = setTimeout(fade.finish, 220);
+        fade.timer = setTimeout(fade.finish, GRID_THUMBNAIL_FADE_MS + 200);
         return true;
     } catch (_) {
-        if (activeGridThumbnailFade?.previous === previous) cancelGridThumbnailFade();
+        if (activeGridThumbnailFades.get(staged)?.previous === previous) cancelGridThumbnailFade(staged);
         return false;
     }
 }
 
 function commitGridThumbnail(canvas, staged, file, tier) {
-    cancelGridThumbnailFade();
+    cancelGridThumbnailFade(canvas);
     const aspect = canvas._shogaGridAspect || canvas.width / canvas.height;
     setGridThumbnailGeometry(staged, aspect);
     staged.className = canvas.className;
@@ -1959,7 +1972,7 @@ function commitGridThumbnail(canvas, staged, file, tier) {
 
 async function pumpMediumGridThumbnail() {
     if (activeMediumThumbnail || viewMode !== 'GRID' || document.hidden || activeJellyfinFolderController ||
-        gridThumbnailScheduler.hasWork()) return;
+        gridThumbnailScheduler.hasWork() || activeGridThumbnailFades.size >= gridThumbnailFadeLimit()) return;
     if (isLightweightPreloading) {
         scheduleMediumGridThumbnail();
         return;
@@ -1973,7 +1986,8 @@ async function pumpMediumGridThumbnail() {
     const cacheLimit = Math.min(Math.floor((isLowEndHardware ? 24 : 96) * 1024 * 1024 / (16 * width * width)), Math.max(isLowEndHardware ? 8 : 20, visibleCount));
     let selected;
     for (const [canvas, file] of nearbyMediumThumbnails) {
-        if (!isCurrentGridThumbnail(canvas, file) || !canvas._thumbnailReady || !mediumGridThumbnailAllowed(file)) continue;
+        if (activeGridThumbnailFades.has(canvas) || !isCurrentGridThumbnail(canvas, file) ||
+            !canvas._thumbnailReady || !mediumGridThumbnailAllowed(file)) continue;
         const tier = (canvas._shogaThumbnailTier || 0) + 1;
         if (tier > 2 || gridThumbnailAttempts.get(canvas) === gridThumbnailEpoch) continue;
         const priority = visibleGridThumbnailPriority(canvas, file);
@@ -2040,7 +2054,7 @@ function resetGridThumbnailObservation() {
 }
 
 dom.gridArea.addEventListener('scroll', () => {
-    cancelMediumGridThumbnail();
+    cancelMediumGridThumbnail(false);
     void gridThumbnailScheduler.pump();
     scheduleMediumGridThumbnail();
 }, { passive: true });
