@@ -8431,38 +8431,107 @@ function navigateLogical(logicalDir) {
 }
 
 function armShogaBackEntry() {
-    if (history.state?.shogaBackEntry) return;
+    const pending = getShogaBackAction();
+    if (hasNativeShogaBack()) {
+        const previous = armShogaBackEntry._watcher;
+        if (!pending) {
+            previous?.destroy();
+            armShogaBackEntry._watcher = null;
+            return;
+        }
+        if (previous) return;
+        try {
+            const watcher = new window.CloseWatcher();
+            armShogaBackEntry._watcher = watcher;
+            watcher.addEventListener('close', () => {
+                if (armShogaBackEntry._watcher !== watcher) return;
+                armShogaBackEntry._watcher = null;
+                performShogaBackAction();
+            }, { once: true });
+            return;
+        } catch (_) {
+            armShogaBackEntry._watcher?.destroy();
+            armShogaBackEntry._watcher = null;
+        }
+    }
+    if (!pending || history.state?.shogaBackEntry) return;
     try { history.pushState({ shogaBackEntry: true }, ''); }
     catch (_) { }
 }
 
-function handleShogaBrowserBack(event) {
-    if (event.state?.shogaBackEntry) return;
-    closeAllPanels();
-    if (activeJellyfinFolderController) {
+function hasNativeShogaBack() {
+    return typeof window.CloseWatcher === 'function' &&
+        (/Android/i.test(navigator.userAgentData?.platform || '') ||
+            /Android/i.test(navigator.userAgent || ''));
+}
+
+function getShogaBackAction() {
+    if (showAlertModal._dismiss) return () => showAlertModal._dismiss(false);
+    if (activeJellyfinFolderController) return () => {
         ++directoryScanGeneration;
         cancelJellyfinFolderLoad();
         hideLoading();
         resumeRemoteThumbnailTransfers();
-        if (viewMode !== 'IDLE') armShogaBackEntry();
-        return;
+    };
+    if (document.getElementById('loading-overlay')?.style.display === 'flex') return () => {
+        const cancel = document.getElementById('loading-cancel');
+        if (cancel && !cancel.hidden && typeof cancel.onclick === 'function') cancel.onclick();
+    };
+    const modals = [
+        ['transcode-warning-modal', 'btn-tw-cancel'],
+        ['jellyfin-modal', 'btn-jf-cancel'],
+        ['transcode-modal', 'btn-transcode-cancel'],
+        ['search-choice-modal', 'modal-search-cancel'],
+        ['confirm-modal', 'modal-cancel'],
+    ];
+    for (const [id, cancelId] of modals) {
+        if (!document.getElementById(id)?.classList.contains('active')) continue;
+        return () => {
+            const cancel = document.getElementById(cancelId);
+            if (typeof cancel?.onclick === 'function') cancel.onclick();
+            else cancel?.click();
+        };
     }
-    if (showAlertModal._dismiss) {
-        showAlertModal._dismiss(false);
-        if (viewMode !== 'IDLE') armShogaBackEntry();
-        return;
-    }
-    if (viewMode === 'VIEWER') {
-        switchToGrid();
-    } else if (viewMode === 'GRID' && dirStack.length > 1) {
+    if (!dom.settingsPanel.classList.contains('hidden') ||
+        !dom.infoPanel.classList.contains('hidden') ||
+        !dom.licensePanel.classList.contains('hidden') ||
+        dom.openDropdown.classList.contains('active') ||
+        dom.bookmarksPanel.classList.contains('active')) return closeAllPanels;
+    if (viewMode === 'VIEWER') return () => switchToGrid();
+    if (viewMode === 'GRID') return dirStack.length > 1
+        ? () => { void navigateGridParent(); }
+        : () => dom.btnHome.click();
+    return null;
+}
+
+function performShogaBackAction() {
+    const action = getShogaBackAction();
+    try {
+        if (action) action();
+    } finally {
         armShogaBackEntry();
-        void navigateGridParent();
-    } else if (viewMode === 'GRID') {
-        dom.btnHome.click();
     }
+    return !!action;
+}
+
+function handleShogaBrowserBack(event) {
+    if (event.state?.shogaBackEntry) return;
+    performShogaBackAction();
 }
 
 window.addEventListener('popstate', handleShogaBrowserBack);
+window.addEventListener('pageshow', armShogaBackEntry);
+const shogaBackObserver = new MutationObserver(armShogaBackEntry);
+for (const panel of [
+    dom.settingsPanel, dom.infoPanel, dom.licensePanel, dom.openDropdown, dom.bookmarksPanel,
+    ...document.querySelectorAll('.modal-overlay'),
+]) {
+    if (panel) shogaBackObserver.observe(panel, { attributes: true, attributeFilter: ['class'] });
+}
+shogaBackObserver.observe(dom.body, { attributes: true, attributeFilter: ['data-view-mode'] });
+shogaBackObserver.observe(document.getElementById('loading-overlay'), { attributes: true, attributeFilter: ['style'] });
+armShogaBackEntry();
+
 
 function cancelActivePointerGestures() {
     if (gridPointer) cancelGridGesture();
@@ -9139,6 +9208,10 @@ dom.viewerArea.addEventListener('pointercancel', handlePointerEnd);
 dom.viewerArea.addEventListener('lostpointercapture', handlePointerEnd);
 
 window.addEventListener('keydown', async (e) => {
+    if (e.key === 'Escape' && hasNativeShogaBack() && !document.fullscreenElement) {
+        if (performShogaBackAction()) e.preventDefault();
+        return;
+    }
     if (e.key === 'Escape') {
         const cancel = document.getElementById('loading-cancel');
         if (cancel && !cancel.hidden && cancel.onclick) {
@@ -9324,17 +9397,9 @@ window.addEventListener('pointermove', (e) => {
 }, { passive: false });
 
 if (dom.btnMobileBack) {
-    dom.btnMobileBack.addEventListener('click', async (e) => {
+    dom.btnMobileBack.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (viewMode === 'VIEWER') {
-            switchToGrid();
-        } else if (viewMode === 'GRID') {
-            if (dirStack.length > 1) {
-                await navigateGridParent();
-            } else {
-                dom.btnHome.click();
-            }
-        }
+        performShogaBackAction();
     });
 }
 
