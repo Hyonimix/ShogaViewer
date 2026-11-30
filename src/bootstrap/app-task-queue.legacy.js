@@ -5,12 +5,11 @@
     options = options || {};
     var onError = options.onError || function () {};
     var queue = [];
-    var processing = false;
+    var active = null;
 
-    async function process() {
-      if (processing) return;
-      processing = true;
-      try {
+    function process() {
+      if (active) return active;
+      active = Promise.resolve().then(async function () {
         while (queue.length > 0) {
           var task = queue.shift();
           try {
@@ -26,10 +25,11 @@
             }
           }
         }
-      } finally {
-        processing = false;
-        if (queue.length > 0) void process();
-      }
+      }).finally(function () {
+        active = null;
+        if (queue.length > 0) return process();
+      });
+      return active;
     }
 
     function enqueue(isValid, run, onCancel) {
