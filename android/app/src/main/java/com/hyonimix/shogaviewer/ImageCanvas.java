@@ -23,6 +23,10 @@ public final class ImageCanvas extends View {
     private float zoom = 1f;
     private float offsetX;
     private float offsetY;
+    private float dragStartX;
+    private float dragStartY;
+    private boolean dragTracking;
+    private boolean swipeHandled;
 
     public ImageCanvas(Context context) {
         super(context);
@@ -88,6 +92,7 @@ public final class ImageCanvas extends View {
                         || Math.abs(moveX) < Math.abs(last.getY() - first.getY())) {
                     return false;
                 }
+                swipeHandled = true;
                 swipeListener.onSwipe(moveX < 0 ? 1 : -1);
                 return true;
             }
@@ -156,9 +161,29 @@ public final class ImageCanvas extends View {
         if (bitmap == null) {
             return true;
         }
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            dragStartX = event.getX();
+            dragStartY = event.getY();
+            boolean primaryButton = event.getButtonState() == 0
+                    || (event.getButtonState() & MotionEvent.BUTTON_PRIMARY) != 0;
+            dragTracking = zoom <= 1.01f && primaryButton;
+            swipeHandled = false;
+        } else if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_CANCEL) {
+            dragTracking = false;
+        }
         scaleDetector.onTouchEvent(event);
         gestureDetector.onTouchEvent(event);
-        if (event.getActionMasked() == MotionEvent.ACTION_UP) {
+        if (action == MotionEvent.ACTION_UP) {
+            if (dragTracking && !swipeHandled && swipeListener != null && zoom <= 1.01f
+                    && !scaleDetector.isInProgress()) {
+                float moveX = event.getX() - dragStartX;
+                float moveY = event.getY() - dragStartY;
+                if (Math.abs(moveX) >= dp(90) && Math.abs(moveX) > Math.abs(moveY)) {
+                    swipeListener.onSwipe(moveX < 0 ? 1 : -1);
+                }
+            }
+            dragTracking = false;
             performClick();
         }
         return true;
