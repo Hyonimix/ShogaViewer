@@ -650,15 +650,22 @@ async function loadFFmpeg() {
                 document.head.appendChild(script);
             });
         };
-        if (!window.FFmpeg) await importScript('./unpkg/ffmpeg.js');
+        const getFFmpegNamespace = () => window.FFmpegWASM || window.FFmpeg;
+        if (!getFFmpegNamespace()) await importScript('./unpkg/ffmpeg.js');
         if (!window.FFmpegUtil) await importScript('./unpkg/index.js');
-        const { FFmpeg } = window.FFmpeg;
+        const ffmpegNamespace = getFFmpegNamespace();
+        if (!ffmpegNamespace || !ffmpegNamespace.FFmpeg) throw new Error('FFmpeg library failed to initialize.');
+        const { FFmpeg } = ffmpegNamespace;
         const instance = new FFmpeg();
         ffmpegInstance = instance;
         try {
+            const resolveAssetUrl = (rel) => {
+                try { return window.location && window.location.href ? new URL(rel, window.location.href).href : rel; }
+                catch (_) { return rel; }
+            };
             await instance.load({
-                coreURL: './unpkg/ffmpeg-core.js',
-                wasmURL: './unpkg/ffmpeg-core.wasm',
+                coreURL: resolveAssetUrl('./unpkg/ffmpeg-core.js'),
+                wasmURL: resolveAssetUrl('./unpkg/ffmpeg-core.wasm'),
             });
             if (ffmpegInstance !== instance) throw new Error('FFmpeg initialization was cancelled.');
             return instance;
@@ -8292,6 +8299,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
 
             const isVideo = files[idx] && isVideoFileLike(files[idx]);
             const mediaEl = document.createElement(isVideo ? 'video' : 'img');
+            mediaEl.draggable = false;
             const url = getFileUrl(idx);
 
             if (mode === 'SPREAD' && indices.length === 2) {
@@ -8314,13 +8322,21 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                 mediaEl.loop = true;
                 mediaEl.muted = true;
 
-                mediaEl.onloadeddata = function () {
+                mediaEl._shogaAutoplayAttempted = false;
+                const handleVideoReady = function () {
                     if (this.isConnected && files[idx] === sourceVideoFile && this.readyState >= 2) {
                         this._shogaReadyVideoFile = sourceVideoFile;
                         refreshGridThumbnailFromVideo(this, sourceVideoFile, idx);
                         releaseViewerPlaceholder(this);
+                        if (!this._shogaAutoplayAttempted && this.closest('#viewer-content') && this.paused) {
+                            this._shogaAutoplayAttempted = true;
+                            this.play().catch(() => { });
+                        }
                     }
                 };
+                mediaEl.onloadeddata = handleVideoReady;
+                mediaEl.oncanplay = handleVideoReady;
+                mediaEl.onplaying = handleVideoReady;
 
                 networkTasks.push({
                     idx, isPlaceholder: false, execute: () => {
@@ -8332,6 +8348,14 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                                         if (!mediaEl.isConnected || files[idx] !== sourceVideoFile ||
                                                 mediaEl.hlsInstance !== hls) return;
                                         hls.loadSource(jellyfinHlsSource(url, sourceVideoFile));
+                                });
+                                hls.on(Hls.Events.MANIFEST_PARSED, () => {
+                                        if (!mediaEl.isConnected || files[idx] !== sourceVideoFile ||
+                                                hls !== mediaEl.hlsInstance) return;
+                                        if (!mediaEl._shogaAutoplayAttempted && mediaEl.closest('#viewer-content')) {
+                                                mediaEl._shogaAutoplayAttempted = true;
+                                                mediaEl.play().catch(() => { });
+                                        }
                                 });
                                 hls.on(Hls.Events.ERROR, (event, data) => {
                                         if (!data?.fatal || !mediaEl.isConnected ||
@@ -8528,7 +8552,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
             }
 
             const needsReload = mediaEl.dataset.loadFailed || mediaEl.dataset.originalUrl !== url ||
-                (mediaEl.tagName.toLowerCase() === 'video' && !mediaEl.hasAttribute('src'));
+                (mediaEl.tagName.toLowerCase() === 'video' && !mediaEl.hasAttribute('src') && !mediaEl.hlsInstance);
             if (!needsReload && !viewerPreviewMediaReady(mediaEl)) attachViewerPlaceholder(slot, idx, files[idx], expectedClass, mediaEl);
             if (needsReload) {
                 delete mediaEl.dataset.loadFailed;
@@ -8585,13 +8609,21 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                     loadPromises.push(new Promise(r => vidResolve = r));
 
                     delete mediaEl._shogaReadyVideoFile;
-                    mediaEl.onloadeddata = function () {
+                    mediaEl._shogaAutoplayAttempted = false;
+                    const handleVideoReady = function () {
                         if (this.isConnected && files[idx] === sourceVideoFile && this.readyState >= 2) {
                             this._shogaReadyVideoFile = sourceVideoFile;
                             refreshGridThumbnailFromVideo(this, sourceVideoFile, idx);
                             releaseViewerPlaceholder(this);
+                            if (!this._shogaAutoplayAttempted && this.closest('#viewer-content') && this.paused) {
+                                this._shogaAutoplayAttempted = true;
+                                this.play().catch(() => { });
+                            }
                         }
                     };
+                    mediaEl.onloadeddata = handleVideoReady;
+                    mediaEl.oncanplay = handleVideoReady;
+                    mediaEl.onplaying = handleVideoReady;
 
                     networkTasks.push({
                         idx, isPlaceholder: false, execute: () => {
@@ -8610,6 +8642,14 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                                             if (!mediaEl.isConnected || files[idx] !== sourceVideoFile ||
                                                     mediaEl.hlsInstance !== hls) return;
                                             hls.loadSource(jellyfinHlsSource(url, sourceVideoFile));
+                                    });
+                                    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+                                            if (!mediaEl.isConnected || files[idx] !== sourceVideoFile ||
+                                                    hls !== mediaEl.hlsInstance) return;
+                                            if (!mediaEl._shogaAutoplayAttempted && mediaEl.closest('#viewer-content')) {
+                                                    mediaEl._shogaAutoplayAttempted = true;
+                                                    mediaEl.play().catch(() => { });
+                                            }
                                     });
                                     hls.on(Hls.Events.ERROR, (event, data) => {
                                             if (!data?.fatal || !mediaEl.isConnected ||
@@ -9125,6 +9165,11 @@ function disposeDetachedSlotNode(node) {
         }
         if (media.tagName === 'VIDEO') {
             media.onloadeddata = null;
+            media.oncanplay = null;
+            media.onplaying = null;
+            media.onloadedmetadata = null;
+            media.onerror = null;
+            delete media._shogaAutoplayAttempted;
             media.removeAttribute('src');
             media.load();
         }
@@ -9517,10 +9562,23 @@ window.addEventListener('wheel', (e) => {
 
 let vW = 0, vH = 0, cW = 0, cH = 0;
 
+dom.viewerArea.addEventListener('dragstart', (e) => {
+    e.preventDefault();
+});
+
 dom.viewerArea.addEventListener('pointerdown', (e) => {
-    if (viewMode !== 'VIEWER' || e.target.closest('#top-bar') || e.target.closest('.panel') || e.target.closest('#bookmarks-panel')) return;
+    if (viewMode !== 'VIEWER' || e.target.closest('#top-bar') || e.target.closest('.panel') || e.target.closest('#bookmarks-panel') || e.target.closest('button, a, input, select, textarea')) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    const targetVideo = e.target.closest ? e.target.closest('video') : null;
+    if (targetVideo) {
+        const rect = targetVideo.getBoundingClientRect();
+        const controlsZone = Math.min(96, Math.max(72, rect.height * 0.2));
+        if (rect.height > 0 && (rect.height <= 96 || (rect.bottom - e.clientY) <= controlsZone)) return;
+    }
 
     if (e.clientX > window.innerWidth - 30) return;
+    if (!targetVideo && e.pointerType === 'mouse') e.preventDefault();
 
     closeAllPanels();
     if (navTimeout) commitNavigation();
@@ -9541,7 +9599,9 @@ dom.viewerArea.addEventListener('pointerdown', (e) => {
     }
     maxPointersDuringTap = Math.max(maxPointersDuringTap, pointers.length);
 
-    try { dom.viewerArea.setPointerCapture(e.pointerId); } catch (err) { }
+    if (!targetVideo) {
+        try { dom.viewerArea.setPointerCapture(e.pointerId); } catch (err) { }
+    }
 
     if (pointers.length === 1) {
         startX = e.clientX; startY = e.clientY;
@@ -9731,6 +9791,11 @@ dom.viewerArea.addEventListener('pointermove', (e) => {
 
         if (!isDragging && Math.hypot(dx, dy) > 10) {
             isDragging = true;
+            try {
+                if (!dom.viewerArea.hasPointerCapture || !dom.viewerArea.hasPointerCapture(e.pointerId)) {
+                    dom.viewerArea.setPointerCapture(e.pointerId);
+                }
+            } catch (err) { }
             dom.body.classList.add('ui-hidden');
 
             const totalW = cW * currentZoom;
@@ -10160,6 +10225,49 @@ window.addEventListener('keydown', async (e) => {
     }
 });
 
+const bookmarkGrip = document.createElement('button');
+bookmarkGrip.type = 'button';
+bookmarkGrip.setAttribute('aria-label', 'Bookmarks');
+bookmarkGrip.setAttribute('aria-controls', 'bookmarks-panel');
+bookmarkGrip.style.cssText = 'position:fixed;right:max(32px,env(safe-area-inset-right));top:50%;transform:translateY(-50%);width:44px;height:min(100px,25vh);padding:0;border:0;background:transparent;z-index:90;touch-action:none;user-select:none;cursor:grab';
+const gripLine = document.createElement('span');
+gripLine.style.cssText = 'display:block;margin:auto;width:5px;height:55%;border-radius:4px;background:#fff9;box-shadow:0 0 3px #000';
+bookmarkGrip.append(gripLine);
+bookmarkGrip.id = "bookmark-grip";
+const gripStyle = document.createElement("style");
+gripStyle.textContent = "body:not([data-view-mode=GRID]):not([data-view-mode=VIEWER]) #bookmark-grip, body:has(#bookmarks-panel.active) #bookmark-grip { display:none }";
+document.head.append(gripStyle);
+document.body.append(bookmarkGrip);
+let gripDrag = null;
+bookmarkGrip.addEventListener('pointerdown', e => {
+    if (!e.isPrimary || e.button !== 0 || gripDrag) return;
+    e.stopPropagation();
+    bookmarkGrip.setPointerCapture(e.pointerId);
+    gripDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+});
+bookmarkGrip.addEventListener('pointermove', e => {
+    if (!gripDrag || gripDrag.id !== e.pointerId) return;
+    const dx = gripDrag.x - e.clientX;
+    const dy = Math.abs(gripDrag.y - e.clientY);
+    if (Math.max(Math.abs(dx), dy) > 8) gripDrag.moved = true;
+    if (dx > 50 && dy < 50 && !dom.bookmarksPanel.classList.contains('active')) {
+        dom.btnBookmarks.click();
+    }
+});
+bookmarkGrip.addEventListener('lostpointercapture', e => {
+    if (gripDrag && gripDrag.id === e.pointerId) gripDrag = null;
+});
+bookmarkGrip.addEventListener('click', e => {
+    e.stopPropagation();
+    if (!e.detail) dom.btnBookmarks.click();
+});
+bookmarkGrip.addEventListener('pointerup', e => {
+    if (!gripDrag || gripDrag.id !== e.pointerId) return;
+    lastPanelSwipeTime = Date.now();
+    if (!gripDrag.moved) dom.btnBookmarks.click();
+    gripDrag = null;
+});
+
 let edgeSwipeStartX = 0;
 let edgeSwipeStartY = 0;
 let isEdgeSwiping = false;
@@ -10167,7 +10275,7 @@ let activeEdgeSwipe = false;
 
 window.addEventListener('pointerdown', (e) => {
     if (dom.bookmarksPanel.classList.contains('active')) return;
-    if (e.clientX > window.innerWidth - 30) {
+    if (e.isPrimary && e.button === 0 && e.clientX > window.innerWidth - 30 && !e.target.closest('button, a, input, select, textarea')) {
         isEdgeSwiping = true;
         activeEdgeSwipe = true;
         edgeSwipeStartX = e.clientX;
