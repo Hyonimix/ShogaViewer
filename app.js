@@ -6144,7 +6144,6 @@ dom.viewerArea.addEventListener('pointerdown', (e) => {
         if (rect.height > 0 && (rect.height <= 96 || (rect.bottom - e.clientY) <= controlsZone)) return;
     }
 
-    if (e.clientX > window.innerWidth - 30) return;
     if (!targetVideo && e.pointerType === 'mouse') e.preventDefault();
 
     closeAllPanels();
@@ -6744,100 +6743,106 @@ window.addEventListener('keydown', async (e) => {
     }
 });
 
-const bookmarkGrip = document.createElement('button');
-bookmarkGrip.type = 'button';
-bookmarkGrip.setAttribute('aria-label', 'Bookmarks');
-bookmarkGrip.setAttribute('aria-controls', 'bookmarks-panel');
-bookmarkGrip.style.cssText = 'position:fixed;right:max(32px,env(safe-area-inset-right));top:50%;transform:translateY(-50%);width:44px;height:min(100px,25vh);padding:0;border:0;background:transparent;z-index:90;touch-action:none;user-select:none;cursor:grab';
-const gripLine = document.createElement('span');
-gripLine.style.cssText = 'display:block;margin:auto;width:5px;height:55%;border-radius:4px;background:#fff9;box-shadow:0 0 3px #000';
-bookmarkGrip.append(gripLine);
-bookmarkGrip.id = "bookmark-grip";
-const gripStyle = document.createElement("style");
-gripStyle.textContent = "body:not([data-view-mode=GRID]):not([data-view-mode=VIEWER]) #bookmark-grip, body:has(#bookmarks-panel.active) #bookmark-grip { display:none }";
-document.head.append(gripStyle);
-document.body.append(bookmarkGrip);
-let gripDrag = null;
-bookmarkGrip.addEventListener('pointerdown', e => {
-    if (!e.isPrimary || e.button !== 0 || gripDrag) return;
-    e.stopPropagation();
-    bookmarkGrip.setPointerCapture(e.pointerId);
-    gripDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+const scrollRail = document.createElement('div');
+scrollRail.id = 'grid-scroll-input';
+scrollRail.setAttribute('aria-hidden', 'true');
+const railStyle = document.createElement('style');
+railStyle.textContent = '#grid-scroll-input {display:none} body[data-view-mode="GRID"] #grid-scroll-input {display:block;position:fixed;right:0;top:0;bottom:0;width:4px;z-index:51;touch-action:none}';
+document.head.append(railStyle);
+document.body.append(scrollRail);
+
+let bookmarkDrag = null;
+window.addEventListener('pointerdown', e => {
+    if (!e.isPrimary) {
+        bookmarkDrag = null;
+        return;
+    }
+    bookmarkDrag = null;
+    if (e.button !== 0 || dom.bookmarksPanel.classList.contains('active')) return;
+    const rail = e.target === scrollRail;
+    const viewer = dom.viewerArea.contains(e.target);
+    if (!rail && !viewer && !dom.gridArea.contains(e.target)) return;
+    if (viewer && currentZoom > 1.01) return;
+    if (e.target.closest('button,a,input,select,textarea,[contenteditable="true"],video,.panel,#top-bar')) return;
+    const width = Math.min(220, window.innerWidth * 0.25);
+    if (!rail && e.clientX < window.innerWidth - width) return;
+    bookmarkDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, rail, viewer,
+        top: dom.gridArea.scrollTop, axis: '', opened: false };
+    if (rail) {
+        e.preventDefault();
+        scrollRail.setPointerCapture(e.pointerId);
+    }
+}, true);
+
+dom.gridArea.addEventListener('dragstart', e => {
+    if (bookmarkDrag && e.target.closest('img')) e.preventDefault();
 });
-bookmarkGrip.addEventListener('pointermove', e => {
-    if (!gripDrag || gripDrag.id !== e.pointerId) return;
-    const dx = gripDrag.x - e.clientX;
-    const dy = Math.abs(gripDrag.y - e.clientY);
-    if (Math.max(Math.abs(dx), dy) > 8) gripDrag.moved = true;
-    if (dx > 50 && dy < 50 && !dom.bookmarksPanel.classList.contains('active')) {
+
+window.addEventListener('pointermove', e => {
+    const drag = bookmarkDrag;
+    if (!drag || drag.id !== e.pointerId) return;
+    const dx = drag.x - e.clientX;
+    const dy = e.clientY - drag.y;
+    if (!drag.axis) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;
+        if (Math.abs(dy) >= Math.abs(dx)) {
+            if (!drag.rail) { bookmarkDrag = null; return; }
+            drag.axis = 'scroll';
+        } else if (dx > 0) {
+            drag.axis = 'bookmark';
+            if (!drag.rail) {
+                if (drag.viewer) {
+                    isPanning = isDragging = false;
+                    axisLocked = null;
+                    initialDistance = maxPointersDuringTap = lastSingleTapTime = 0;
+                    clearTimeout(singleTapTimeout);
+                    dom.viewerSlider.style.transform = 'translateX(0px)';
+                } else {
+                    isGridSwiping = isGridPulling = false;
+                    gridPtrDistance = 0;
+                    dom.gridArea.style.transform = '';
+                    dom.gridArea.style.transition = '';
+                }
+                pointers = [];
+                const area = drag.viewer ? dom.viewerArea : dom.gridArea;
+                try { area.setPointerCapture(e.pointerId); } catch (_) { }
+            }
+        } else { bookmarkDrag = null; return; }
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    if (drag.axis === 'scroll') {
+        const grid = dom.gridArea;
+        const range = grid.scrollHeight - grid.clientHeight;
+        const thumb = Math.max(18, grid.clientHeight ** 2 / grid.scrollHeight);
+        if (range > 0) grid.scrollTop = drag.top + dy * range / Math.max(1, grid.clientHeight - thumb);
+    } else if (!drag.opened && dx >= 50 && dx > Math.abs(dy)) {
+        drag.opened = true;
         dom.btnBookmarks.click();
     }
-});
-bookmarkGrip.addEventListener('lostpointercapture', e => {
-    if (gripDrag && gripDrag.id === e.pointerId) gripDrag = null;
-});
-bookmarkGrip.addEventListener('click', e => {
-    e.stopPropagation();
-    if (!e.detail) dom.btnBookmarks.click();
-});
-bookmarkGrip.addEventListener('pointerup', e => {
-    if (!gripDrag || gripDrag.id !== e.pointerId) return;
-    lastPanelSwipeTime = Date.now();
-    if (!gripDrag.moved) dom.btnBookmarks.click();
-    gripDrag = null;
-});
+}, { capture: true, passive: false });
 
-let edgeSwipeStartX = 0;
-let edgeSwipeStartY = 0;
-let isEdgeSwiping = false;
-let activeEdgeSwipe = false;
-
-window.addEventListener('pointerdown', (e) => {
-    if (dom.bookmarksPanel.classList.contains('active')) return;
-    if (e.isPrimary && e.button === 0 && e.clientX > window.innerWidth - 30 && !e.target.closest('button, a, input, select, textarea')) {
-        isEdgeSwiping = true;
-        activeEdgeSwipe = true;
-        edgeSwipeStartX = e.clientX;
-        edgeSwipeStartY = e.clientY;
+function endBookmarkDrag(e) {
+    const drag = bookmarkDrag;
+    if (!drag || drag.id !== e.pointerId) return;
+    bookmarkDrag = null;
+    if (drag.axis === 'bookmark') {
+        lastPanelSwipeTime = Date.now();
+        e.stopPropagation();
+    } else if (drag.rail && !drag.axis && e.type === 'pointerup') {
+        const grid = dom.gridArea;
+        const ratio = e.clientY / grid.clientHeight;
+        if (ratio * grid.scrollHeight < grid.scrollTop) grid.scrollTop -= grid.clientHeight;
+        else if (ratio * grid.scrollHeight > grid.scrollTop + grid.clientHeight) grid.scrollTop += grid.clientHeight;
     }
-});
-
-window.addEventListener('pointermove', (e) => {
-    if (!isEdgeSwiping) return;
-    const dx = edgeSwipeStartX - e.clientX;
-    const dy = Math.abs(e.clientY - edgeSwipeStartY);
-
-    if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 5) {
-        if (e.cancelable) e.preventDefault();
-    }
-
-    if (dx > 50 && dy < 50) {
-        isEdgeSwiping = false;
-        closeAllPanels();
-        dom.bookmarksPanel.classList.add('active');
-        renderBookmarks();
-    }
-}, { passive: false });
-
-window.addEventListener('pointerup', () => {
-    if (isEdgeSwiping || activeEdgeSwipe) lastPanelSwipeTime = Date.now();
-    isEdgeSwiping = false;
-    activeEdgeSwipe = false;
-});
-window.addEventListener('pointercancel', () => {
-    if (isEdgeSwiping || activeEdgeSwipe) lastPanelSwipeTime = Date.now();
-    isEdgeSwiping = false;
-    activeEdgeSwipe = false;
-});
-
-window.addEventListener('touchmove', (e) => {
-    if (!isEdgeSwiping) return;
-    const touch = e.touches[0];
-    const dx = edgeSwipeStartX - touch.clientX;
-    const dy = Math.abs(touch.clientY - edgeSwipeStartY);
-    if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 5) {
-        if (e.cancelable) e.preventDefault();
-    }
+}
+window.addEventListener('pointerup', endBookmarkDrag, true);
+window.addEventListener('pointercancel', endBookmarkDrag, true);
+window.addEventListener('blur', () => { bookmarkDrag = null; });
+scrollRail.addEventListener('wheel', e => {
+    if (e.ctrlKey) return;
+    e.preventDefault();
+    dom.gridArea.scrollTop += e.deltaY * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? dom.gridArea.clientHeight : 1);
 }, { passive: false });
 
 let bmSwipeStartX = 0;
