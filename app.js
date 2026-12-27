@@ -1139,7 +1139,7 @@ function backArrowContrast(rgb) {
 }
 
 function needsBackContrast(ratios, wasEnhanced) {
-    return ratios.some(ratio => ratio === null || ratio < (wasEnhanced ? 3.5 : 3));
+    return ratios.some(ratio => ratio === null || ratio < (wasEnhanced ? 3.5 : 3.2));
 }
 
 function mediaSourcePoint(rect, width, height, fit, position, x, y) {
@@ -1212,8 +1212,8 @@ function scrollTopButtonIsVisible() {
         dom.btnScrollTop.classList.contains('is-visible');
 }
 
-const backArrowPoints = [[0.25, 0.5], [0.5, 0.5], [0.75, 0.5], [0.4, 0.35], [0.4, 0.65]];
-const scrollTopArrowPoints = [[0.5, 0.25], [0.5, 0.5], [0.5, 0.75], [0.35, 0.4], [0.65, 0.4]];
+const backArrowPoints = [[0.25, 0.5], [0.5, 0.5], [0.75, 0.5], [0.45, 0.28], [0.45, 0.72]];
+const scrollTopArrowPoints = [[0.5, 0.25], [0.5, 0.5], [0.5, 0.75], [0.28, 0.45], [0.72, 0.45]];
 
 function updateNavigationContrast(button, points) {
     const rect = button.querySelector('svg')?.getBoundingClientRect();
@@ -7309,8 +7309,8 @@ function switchToGrid(initialScrollTop = null) {
     titleSpan.style.fontWeight = '600';
     titleSpan.style.paddingLeft = '5px';
     if (dirStack[dirStack.length - 1]?.isJellyfin) {
-        titleSpan.className = 'grid-title-with-action';
-        titleSpan.prepend(createJellyfinLogoutButton());
+        headerContainer.className = 'jf-grid-header';
+        headerContainer.appendChild(createJellyfinLogoutButton());
     }
     headerContainer.appendChild(titleSpan);
 
