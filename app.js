@@ -533,7 +533,20 @@ function animationImageFormat(file) {
     return /\.(gif|apng|webp|png|avif)$/i.exec(file?.name || '')?.[1].toLowerCase() || null;
 }
 
-function animationHeaderState(bytes, format) {
+// Some encoders leave disposal unspecified for independent transparent frames.
+// Only edit a private buffer, and publish it only after validating the entire GIF.
+async function viewerGifBlob(blob) {
+    if (blob.size > (isLowEndHardware ? 8 : 32) * 1024 * 1024) return blob;
+    try {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        if (animationHeaderState(bytes, 'gif', true) === true) {
+            return new Blob([bytes], { type: 'image/gif' });
+        }
+    } catch (_) { /* Keep native decoding available when the copy fails. */ }
+    return blob;
+}
+
+function animationHeaderState(bytes, format, repairDisposal = false) {
     const ascii = (offset, value) => [...value].every((c, i) => bytes[offset + i] === c.charCodeAt(0));
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (format === 'apng') return true;
@@ -541,16 +554,31 @@ function animationHeaderState(bytes, format) {
         if (bytes.length < 13 || !(ascii(0, 'GIF87a') || ascii(0, 'GIF89a'))) return null;
         let p = 13 + ((bytes[10] & 128) ? 3 * (2 << (bytes[10] & 7)) : 0);
         let frames = 0;
+        let control = -1;
         while (p < bytes.length) {
             const tag = bytes[p++];
-            if (tag === 0x3b) return frames === 1 ? false : null;
+            if (tag === 0x3b) {
+                if (repairDisposal) return frames > 1 && control === -1 && p === bytes.length;
+                return frames === 1 ? false : null;
+            }
             if (tag === 0x2c) {
-                if (++frames > 1) return true;
+                if (++frames > 1 && !repairDisposal) return true;
                 if (p + 9 > bytes.length) return null;
+                if (repairDisposal) {
+                    if (control < 0 || view.getUint32(p) !== 0 ||
+                        view.getUint32(p + 4) !== view.getUint32(6)) return null;
+                    bytes[control] |= 2 << 2; // Restore to background before the next frame.
+                    control = -1;
+                }
                 const flags = bytes[p + 8];
                 p += 9 + ((flags & 128) ? 3 * (2 << (flags & 7)) : 0) + 1;
             } else if (tag === 0x21) {
-                p++;
+                const label = bytes[p++];
+                if (repairDisposal && label === 0xf9) {
+                    // Transparency enabled, no disposal or user input flags.
+                    if (control !== -1 || bytes[p] !== 4 || bytes[p + 1] !== 1 || bytes[p + 5] !== 0) return null;
+                    control = p + 1;
+                } else if (repairDisposal && label !== 0xff && label !== 0xfe) return null;
             } else return null;
             let length;
             do {
@@ -6133,6 +6161,12 @@ async function adaptiveLocalBlob(file, plan, signal, width = file._shogaAdaptive
 }
 
 async function prepareAdaptiveLocalImage(img, file, isCurrentLoad, originalUrl, isAnimated) {
+    if (isAnimated && animationImageFormat(file) === 'gif') {
+        const display = await viewerGifBlob(file);
+        if (display === file || !isCurrentLoad()) return originalUrl;
+        img.dataset.adaptiveBlobUrl = URL.createObjectURL(display);
+        return img.dataset.adaptiveBlobUrl;
+    }
     if (isAnimated || !isAdaptiveLocalCandidate(file) || !await getAdaptiveLocalDimensions(file) || !isCurrentLoad()) return originalUrl;
     const plan = viewerResolutionPlan(img, file);
     if (plan.original) {
@@ -6453,7 +6487,8 @@ async function fetchViewerJellyfinImage(img, sourceFile, isCurrentLoad, fallback
                 img._shogaAdaptiveOriginalBlob = bounded.source;
             }
         }
-        blob = bounded.blob;
+        blob = format === 'gif' ? await viewerGifBlob(bounded.blob) : bounded.blob;
+        if (!isCurrentLoad() || controller.signal.aborted) return null;
         const blobUrl = URL.createObjectURL(blob);
         if (!bounded.animated) img._shogaAdaptiveResolution = { ...requestedPlan, original: bounded.original };
         else delete img._shogaAdaptiveResolution;
@@ -8135,7 +8170,9 @@ function ensureViewerPlaceholder(slot, index, file, sideClass = '', media = null
         preview.style.setProperty('--preview-width', width + 'px');
         preview.style.setProperty('--preview-height', height + 'px');
     }
-    const entry = getViewerPreviewPixels(index, file, source);
+    // Grid video pixels contain a baked-in play icon, not a clean poster.
+    const video = isVideoFileLike(file);
+    const entry = video ? null : getViewerPreviewPixels(index, file, source);
     if (entry && preview._shogaPixels !== entry.revision) {
         const canvas = copyViewerPreview(entry.canvas);
         if (canvas) {
@@ -8145,7 +8182,7 @@ function ensureViewerPlaceholder(slot, index, file, sideClass = '', media = null
     }
     preview.classList.toggle('shoga-placeholder-ready', !!preview._shogaPixels);
     preview.classList.toggle('shoga-placeholder-loading', !preview._shogaPixels);
-    if (!preview._shogaPixels) preview.textContent = 'Loading page…';
+    if (!preview._shogaPixels) preview.textContent = video ? 'Loading video…' : 'Loading page…';
     if (media) {
         if (preview._shogaOwner && preview._shogaOwner !== media && preview._shogaOwner._placeholder === preview) {
             delete preview._shogaOwner._placeholder;
@@ -8200,7 +8237,7 @@ function scheduleViewerPlaceholderRequest(slot, index, file, sideClass, media) {
 
 function attachViewerPlaceholder(slot, index, file, sideClass, media) {
     const preview = ensureViewerPlaceholder(slot, index, file, sideClass, media);
-    if (preview && !preview._shogaPixels) scheduleViewerPlaceholderRequest(slot, index, file, sideClass, media);
+    if (preview && !preview._shogaPixels && !isVideoFileLike(file)) scheduleViewerPlaceholderRequest(slot, index, file, sideClass, media);
 }
 
 async function revealViewerImage(img, fileIndex, sourceFile, isCurrentLoad) {
@@ -8215,6 +8252,10 @@ async function revealViewerImage(img, fileIndex, sourceFile, isCurrentLoad) {
     const isDecoded = () => isCurrent() && img.complete && img.naturalWidth > 0;
     if (!isDecoded()) return false;
     syncLoadedImageOriginalDimensions(img, sourceFile);
+    // Never composite a frozen preview over transparent animation frames.
+    if (sourceFile.type === 'image/gif' || /\.gif$/i.test(sourceFile.name)) {
+        releaseViewerPlaceholder(img, true);
+    }
     img.style.transition = 'none';
     img.style.opacity = '1';
     if (img._placeholder) {
@@ -8327,7 +8368,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                     if (this.isConnected && files[idx] === sourceVideoFile && this.readyState >= 2) {
                         this._shogaReadyVideoFile = sourceVideoFile;
                         refreshGridThumbnailFromVideo(this, sourceVideoFile, idx);
-                        releaseViewerPlaceholder(this);
+                        releaseViewerPlaceholder(this, true);
                         if (!this._shogaAutoplayAttempted && this.closest('#viewer-content') && this.paused) {
                             this._shogaAutoplayAttempted = true;
                             this.play().catch(() => { });
@@ -8614,7 +8655,7 @@ function populateSlot(slot, targetIndex, token = null, onComplete = null) {
                         if (this.isConnected && files[idx] === sourceVideoFile && this.readyState >= 2) {
                             this._shogaReadyVideoFile = sourceVideoFile;
                             refreshGridThumbnailFromVideo(this, sourceVideoFile, idx);
-                            releaseViewerPlaceholder(this);
+                            releaseViewerPlaceholder(this, true);
                             if (!this._shogaAutoplayAttempted && this.closest('#viewer-content') && this.paused) {
                                 this._shogaAutoplayAttempted = true;
                                 this.play().catch(() => { });
@@ -9566,18 +9607,20 @@ dom.viewerArea.addEventListener('dragstart', (e) => {
     e.preventDefault();
 });
 
+function hitsVideoControls(event) {
+    const video = event.target.closest?.('video');
+    if (!video || document.fullscreenElement === video) return !!video;
+    const rect = video.getBoundingClientRect();
+    const controlsZone = Math.min(96, Math.max(72, rect.height * 0.2));
+    return rect.height > 0 && rect.bottom - event.clientY <= controlsZone;
+}
+
 dom.viewerArea.addEventListener('pointerdown', (e) => {
     if (viewMode !== 'VIEWER' || e.target.closest('#top-bar') || e.target.closest('.panel') || e.target.closest('#bookmarks-panel') || e.target.closest('button, a, input, select, textarea')) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
 
-    const targetVideo = e.target.closest ? e.target.closest('video') : null;
-    if (targetVideo) {
-        const rect = targetVideo.getBoundingClientRect();
-        const controlsZone = Math.min(96, Math.max(72, rect.height * 0.2));
-        if (rect.height > 0 && (rect.height <= 96 || (rect.bottom - e.clientY) <= controlsZone)) return;
-    }
-
-    if (!targetVideo && e.pointerType === 'mouse') e.preventDefault();
+    if (hitsVideoControls(e)) return;
+    if (e.pointerType === 'mouse') e.preventDefault();
 
     closeAllPanels();
     if (navTimeout) commitNavigation();
@@ -9598,9 +9641,8 @@ dom.viewerArea.addEventListener('pointerdown', (e) => {
     }
     maxPointersDuringTap = Math.max(maxPointersDuringTap, pointers.length);
 
-    if (!targetVideo) {
-        try { dom.viewerArea.setPointerCapture(e.pointerId); } catch (err) { }
-    }
+    // Route the ensuing click to the viewer, avoiding native video pause/fullscreen.
+    try { dom.viewerArea.setPointerCapture(e.pointerId); } catch (err) { }
 
     if (pointers.length === 1) {
         startX = e.clientX; startY = e.clientY;
@@ -10063,7 +10105,9 @@ function handlePointerEnd(e) {
                             const w = Number(imgRef.dataset.origNw) || imgRef.naturalWidth || imgRef.videoWidth;
                             const h = Number(imgRef.dataset.origNh) || imgRef.naturalHeight || imgRef.videoHeight;
                             const scaleRate = Math.min(imgRef.offsetWidth / w, imgRef.offsetHeight / h);
-                            if (scaleRate > 0) newZoom = Math.min(maxZoomLimit, 1 / scaleRate);
+                            if (scaleRate > 0 && (imgRef.tagName !== 'VIDEO' || scaleRate < 1)) {
+                                newZoom = Math.min(maxZoomLimit, 1 / scaleRate);
+                            }
                         }
                         const cx = clickX - vW / 2;
                         const cy = clickY - vH / 2;
@@ -10244,7 +10288,7 @@ window.addEventListener('pointerdown', e => {
     const viewer = dom.viewerArea.contains(e.target);
     if (!rail && !viewer && !dom.gridArea.contains(e.target)) return;
     if (viewer && currentZoom > 1.01) return;
-    if (e.target.closest('button,a,input,select,textarea,[contenteditable="true"],video,.panel,#top-bar')) return;
+    if (e.target.closest('button,a,input,select,textarea,[contenteditable="true"],.panel,#top-bar') || hitsVideoControls(e)) return;
     const width = Math.min(220, window.innerWidth * 0.25);
     if (!rail && e.clientX < window.innerWidth - width) return;
     bookmarkDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, rail, viewer,
